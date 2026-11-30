@@ -422,7 +422,7 @@ func (c *Controller) evaluate(ctx context.Context, sha, lastApplied string, last
 		if errors.As(err, &ee) {
 			detail = ee.Cause()
 			// Messages show the cause; the journal keeps Nix's trace.
-			c.log().WarnContext(ctx, "evaluation failed", "commit", sha, "nix", ee.Detail)
+			c.log().WarnContext(ctx, "evaluation failed", "commit", sha, "nixError", ee.Detail)
 		}
 		if lastGood != nil && lastGood.flakeLock != lock {
 			return nil, fmt.Errorf("commit %s changes flake.lock: the host configuration changed; apply it with nixos-rebuild first. Nix reported:\n%s", short(sha), detail)

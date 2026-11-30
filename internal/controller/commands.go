@@ -13,12 +13,13 @@ import (
 
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/ir"
+	"github.com/letthemplay/Strata/internal/nixattest"
 )
 
 // Subcommands returns the controller's subcommands. stdin is read by
 // `validate-ir -`.
 func Subcommands(stdin io.Reader) []cli.Subcommand {
-	return []cli.Subcommand{runCommand(), evalCommand(stdin, os.Stdout), {
+	return []cli.Subcommand{runCommand(), evalCommand(stdin, os.Stdout), nixattest.CheckCommand(), {
 		Name:    "validate-ir",
 		Usage:   "FILE|-",
 		Summary: "Validate an IR document (nix eval --json .#nixosConfigurations.NODE.config.strata.ir)",

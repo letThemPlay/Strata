@@ -1,0 +1,685 @@
+//go:build linux && (amd64 || arm64)
+
+// Package hostroots is the GC-root lifecycle of PR 5b host builds
+// (host-build-design-addendum §5.3, §11): input-root registration with the
+// §5.3 guards, root verification V (§11.3), release (§11.4), temporary-link
+// cleanup (§11.7) and startup recovery (§11.5–§11.5.2), journaled in the
+// build journal (§12). Root-registration state and build-execution state
+// are tracked separately (§11.5.2): nothing here writes or changes a
+// build's execution records except the §12.4 settlement of a build whose
+// realization never started.
+package hostroots
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/letthemplay/Strata/internal/buildjournal"
+	"github.com/letthemplay/Strata/internal/faultpoint"
+	"github.com/letthemplay/Strata/internal/hostbuild"
+	"github.com/letthemplay/Strata/internal/nixexec"
+)
+
+// Nix is the subset of nixexec.Runner the lifecycle uses.
+type Nix interface {
+	CheckValidity(ctx context.Context, path string) (bool, error)
+	RegisterRoot(ctx context.Context, link, path string) (nixexec.Result, error)
+	QueryRoots(ctx context.Context, path string) ([]nixexec.RootLine, error)
+}
+
+// Manager owns the controller's roots under StateDir/gcroots.
+type Manager struct {
+	// StateDir is the controller's state directory (§11.1).
+	StateDir string
+	// AutoDir is Nix's automatic-root directory (/nix/var/nix/gcroots/auto).
+	AutoDir string
+	// AutoUID owns AutoDir and its parent (0: root, the daemon).
+	AutoUID int
+	// UID is the controller's UID: the owner of every Strata link.
+	UID int
+	Nix Nix
+
+	// beforeRemove is a test hook between a temporary link's inspection
+	// and its removal (nil in production).
+	beforeRemove func(name string)
+	// syncHook, if set (tests only), runs before each directory fsync and
+	// can make it fail.
+	syncHook func(path string) error
+}
+
+// Kinds of root (§12.2 ROOT_INTENT kind).
+const (
+	KindInput = "input"
+	KindBuild = "build"
+)
+
+// Failure and observation reasons.
+const (
+	ReasonInterruptedNotCreated = "interrupted-not-created"
+	ReasonTargetInvalid         = "target-invalid"
+)
+
+// ErrRefused is a registration refused before or by Nix (the build would be
+// refused refused-input-unprotected, or refused-nix-version).
+var ErrRefused = errors.New(hostbuild.RefusedInputUnprotected)
+
+// InputLink is the logical link of an input root (§11.1).
+func (m *Manager) InputLink(buildID, path string) string {
+	return filepath.Join(m.StateDir, "gcroots", "inputs", buildID, strings.TrimPrefix(path, "/nix/store/"))
+}
+
+func (m *Manager) inputDir(buildID string) (dir, error) {
+	return openChain(m.StateDir, m.UID, "gcroots", "inputs", buildID)
+}
+
+// openInputDirMaybe opens the per-build directory; absent → (dir{}, false, nil).
+func (m *Manager) openInputDirMaybe(buildID string) (dir, bool, error) {
+	d, err := m.inputDir(buildID)
+	if errors.Is(err, syscall.ENOENT) {
+		return dir{}, false, nil
+	}
+	if err != nil {
+		return dir{}, false, err
+	}
+	return d, true, nil
+}
+
+func buildID(j *buildjournal.Journal) (string, error) {
+	reg, err := j.Registration()
+	if err != nil {
+		return "", fmt.Errorf("build registration: %w", err)
+	}
+	return reg.BuildID, nil
+}
+
+// RegisterInput registers one input root (§5.3, §5.4 step 3): guards 1, 2
+// and 7 before any journal record; ROOT_INTENT; the exact registration
+// command (guard 6 in nixexec); the K5 stream contract (guard 3); exit 0
+// (guard 4); V and the automatic entry (guard 5); then ROOT_CREATED. On a
+// failure after the intent, Strata's own link (if any) is removed and
+// ROOT_FAILED journaled. A refusal is returned as an error wrapping
+// ErrRefused; nothing is ever created for an invalid path.
+func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, path string) error {
+	id, err := buildID(j)
+	if err != nil {
+		return err
+	}
+	if !nixexec.ValidStorePath(path) { // guard 1
+		return fmt.Errorf("%w: %q is not a valid store path", ErrRefused, path)
+	}
+	link := m.InputLink(id, path)
+	if r := m.replay(j); r.links[link] != nil && r.links[link].Intent && !r.links[link].settled() {
+		return fmt.Errorf("%w: an earlier registration of %s is unresolved", ErrRefused, link)
+	}
+	valid, err := m.Nix.CheckValidity(ctx, path) // guard 2
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+	if !valid {
+		return fmt.Errorf("%w: %s is not valid", ErrRefused, path)
+	}
+	if err := m.precheck(id, link, path); err != nil { // guard 7
+		return err
+	}
+	if err := appendRec(j, "ROOT_INTENT", "root", map[string]any{"kind": KindInput, "link": link, "path": path}); err != nil {
+		return err
+	}
+	faultpoint.Hit("root-after-intent")
+	if reason, keep := m.registerAndVerify(ctx, link, path); reason != "" {
+		if keep {
+			// N45: not known durable; the intent stays unresolved and the
+			// link stays for recovery to re-verify. No ROOT_CREATED.
+			return fmt.Errorf("%w: %s; intent left unresolved for recovery", ErrRefused, reason)
+		}
+		return m.fail(j, id, link, path, reason)
+	}
+	faultpoint.Hit("root-after-verify")
+	if err := appendRec(j, "ROOT_CREATED", "root", map[string]any{"link": link, "path": path, "recovered": false}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// precheck is guard 7: Lk absent, or a symlink (ours) to exactly path.
+func (m *Manager) precheck(id, link, path string) error {
+	d, ok, err := m.openInputDirMaybe(id)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+	if !ok {
+		return nil
+	}
+	defer d.close()
+	e, err := d.inspect(filepath.Base(link))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+	if e.Exists && !e.isOwnLink(m.UID, path) {
+		return fmt.Errorf("%w: %s exists and is not a link to %s", ErrRefused, link, path)
+	}
+	return nil
+}
+
+// registerAndVerify runs the registration client and checks guards 3–5,
+// with the N45 durable publication between the client and verification.
+// It returns "" on success, otherwise the failure reason; keepIntent is
+// true when the failure is a durability failure (the link is Strata's and
+// may be a root, but isn't known to be durable): the intent then stays
+// unresolved for recovery to re-verify, and nothing is removed.
+func (m *Manager) registerAndVerify(ctx context.Context, link, path string) (reason string, keepIntent bool) {
+	res, err := m.Nix.RegisterRoot(ctx, link, path)
+	faultpoint.Hit("root-after-client")
+	if err != nil {
+		return "client: " + err.Error(), false
+	}
+	lines, complete := splitLines(res.Stderr)
+	if err := hostbuild.CheckRegistrationStream(lines, res.Exit, complete); err != nil {
+		return "monitor: " + err.Error(), false
+	}
+	if res.Exit != 0 {
+		return fmt.Sprintf("client exited %d", res.Exit), false
+	}
+	if err := m.publishDurably(link); err != nil {
+		return "durability: " + err.Error(), true
+	}
+	if err := m.Verify(ctx, link, path); err != nil {
+		return "verification: " + err.Error(), false
+	}
+	return "", false
+}
+
+// publishDurably is N45: neither the Nix client (out-link: createDirs,
+// symlink, rename) nor the daemon (automatic entry: symlink, rename) fsyncs
+// ([C] indirect-root-store.cc:7-17, gc.cc:47-52), so Strata makes both
+// directory entries durable before ROOT_CREATED: every controller-owned
+// directory from the state directory down to the link's directory (Nix may
+// have created any of them), innermost first; then the automatic-root
+// directory and its parent (owned by AutoUID). Each directory is opened
+// without following a link and checked to be a directory with the expected
+// owner. Any failure is returned; nothing is retried by a weaker path.
+func (m *Manager) publishDurably(link string) error {
+	comps := relComponents(m.StateDir, filepath.Dir(link))
+	faultpoint.Hit("root-before-linkdir-fsync")
+	for i := len(comps); i >= 0; i-- {
+		d, err := openChain(m.StateDir, m.UID, comps[:i]...)
+		if err != nil {
+			return err
+		}
+		err = m.fsyncDir(d)
+		d.close()
+		if err != nil {
+			return err
+		}
+	}
+	faultpoint.Hit("root-after-linkdir-fsync")
+	faultpoint.Hit("root-before-autodir-fsync")
+	for _, p := range []string{m.AutoDir, filepath.Dir(m.AutoDir)} {
+		fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("opening %s: %w", p, err)
+		}
+		d := dir{fd: fd, path: p}
+		err = d.checkOwned(m.AutoUID)
+		if err == nil {
+			err = m.fsyncDir(d)
+		}
+		d.close()
+		if err != nil {
+			return err
+		}
+	}
+	faultpoint.Hit("root-after-autodir-fsync")
+	return nil
+}
+
+func (m *Manager) fsyncDir(d dir) error {
+	if m.syncHook != nil {
+		if err := m.syncHook(d.path); err != nil {
+			return fmt.Errorf("fsync %s: %w", d.path, err)
+		}
+	}
+	return d.sync()
+}
+
+func splitLines(b []byte) ([][]byte, bool) {
+	if len(b) == 0 {
+		return nil, true
+	}
+	complete := b[len(b)-1] == '\n'
+	s := strings.TrimSuffix(string(b), "\n")
+	var out [][]byte
+	for _, l := range strings.Split(s, "\n") {
+		out = append(out, []byte(l))
+	}
+	return out, complete
+}
+
+// fail removes Strata's own link (only a controller-owned symlink to
+// exactly path, in this build's directory) and journals ROOT_FAILED.
+func (m *Manager) fail(j *buildjournal.Journal, id, link, path, reason string) error {
+	if err := m.removeOwnLink(id, link, path); err != nil {
+		return fmt.Errorf("%w: %s; the link could not be removed: %w", ErrRefused, reason, err)
+	}
+	faultpoint.Hit("root-after-unlink")
+	if err := appendRec(j, "ROOT_FAILED", "root", map[string]any{"link": link, "reason": reason}); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %s", ErrRefused, reason)
+}
+
+// errNotOurs: the entry at a link isn't Strata's own link to the path.
+var errNotOurs = errors.New("entry is not Strata's own link to the recorded path")
+
+func (m *Manager) removeOwnLink(id, link, path string) error {
+	d, ok, err := m.openInputDirMaybe(id)
+	if err != nil || !ok {
+		return err
+	}
+	defer d.close()
+	name := filepath.Base(link)
+	e, err := d.inspect(name)
+	if err != nil {
+		return err
+	}
+	if !e.Exists {
+		return nil
+	}
+	if !e.isOwnLink(m.UID, path) {
+		return errNotOurs
+	}
+	if err := syscall.Unlinkat(d.fd, name); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("unlinkat %s: %w", link, err)
+	}
+	return m.fsyncDir(d)
+}
+
+// Verify is V(Lk, P) (§11.3) plus the automatic entry: Lk is a
+// controller-owned symlink to exactly P; P is valid; the roots query's
+// stdout has exactly one line for Lk, naming P; and the automatic entry
+// nix32(sha1(Lk)) points to Lk. stderr is never used.
+func (m *Manager) Verify(ctx context.Context, link, path string) error {
+	d, err := openChain(m.StateDir, m.UID, relComponents(m.StateDir, filepath.Dir(link))...)
+	if err != nil {
+		return err
+	}
+	e, err := d.inspect(filepath.Base(link))
+	d.close()
+	if err != nil {
+		return err
+	}
+	if !e.isOwnLink(m.UID, path) {
+		return fmt.Errorf("%s is not a controller-owned link to %s", link, path)
+	}
+	valid, err := m.Nix.CheckValidity(ctx, path)
+	if err != nil {
+		return fmt.Errorf("validity of %s: %w", path, err)
+	}
+	if !valid {
+		return fmt.Errorf("%s is not valid", path)
+	}
+	roots, err := m.Nix.QueryRoots(ctx, path)
+	if err != nil {
+		return fmt.Errorf("roots of %s: %w", path, err)
+	}
+	n := 0
+	for _, r := range roots {
+		if r.Link == link {
+			n++
+			if r.Path != path {
+				return fmt.Errorf("roots query lists %s -> %s", link, r.Path)
+			}
+		}
+	}
+	if n != 1 {
+		return fmt.Errorf("roots query lists %s %d times, want 1", link, n)
+	}
+	return m.checkAutoEntry(link)
+}
+
+func (m *Manager) checkAutoEntry(link string) error {
+	ad, err := syscall.Open(m.AutoDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("automatic roots directory can't be read: %w", err)
+	}
+	defer func() { _ = syscall.Close(ad) }()
+	t, err := readlinkat(ad, AutoEntryName(link))
+	if err != nil {
+		return fmt.Errorf("automatic entry for %s: %w", link, err)
+	}
+	if t != link {
+		return fmt.Errorf("automatic entry for %s points to %s", link, t)
+	}
+	return nil
+}
+
+func relComponents(root, p string) []string {
+	rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
+	if rel == "" {
+		return nil
+	}
+	return strings.Split(rel, "/")
+}
+
+// ---- release (§11.4) and temporary links (§11.7) ----
+
+// ReleaseResult reports root release and temporary-link cleanup separately.
+type ReleaseResult struct {
+	Released  []string `json:"released"`
+	Preserved []string `json:"preserved,omitempty"`
+	Complete  bool     `json:"complete"`
+	Cleanup   Cleanup  `json:"cleanup"`
+	DirGone   bool     `json:"dirRemoved"`
+}
+
+// Release releases the build's created, unreleased roots of the given
+// kinds: ROOTS_RELEASE_INTENT {links}; unlinkat of each (only Strata's own
+// link to the recorded path; an absent link counts as released); fsync;
+// ROOTS_RELEASED {links} only if every one was released, otherwise RECOVERY
+// release-incomplete (the intent stays pending). Entries of unresolved
+// intents are never touched. Then temporary-link cleanup and rmdir of the
+// directory only if empty.
+func (m *Manager) Release(j *buildjournal.Journal, kinds ...string) (ReleaseResult, error) {
+	id, err := buildID(j)
+	if err != nil {
+		return ReleaseResult{}, err
+	}
+	r := m.replay(j)
+	want := map[string]bool{}
+	for _, k := range kinds {
+		want[k] = true
+	}
+	var links []string
+	for _, l := range r.order {
+		s := r.links[l]
+		if s.Created && !s.Released && want[s.Kind] {
+			links = append(links, l)
+		}
+	}
+	if len(r.pendingRelease) > 0 {
+		links = r.pendingRelease
+	} else if err := appendRec(j, "ROOTS_RELEASE_INTENT", "release", map[string]any{"links": links}); err != nil {
+		return ReleaseResult{}, err
+	}
+	faultpoint.Hit("release-after-intent")
+	var res ReleaseResult
+	for i, l := range links {
+		s := r.links[l]
+		if s == nil {
+			res.Preserved = append(res.Preserved, l)
+			continue
+		}
+		if err := m.removeOwnLinkAny(l, s.Path); err != nil {
+			res.Preserved = append(res.Preserved, l)
+			continue
+		}
+		res.Released = append(res.Released, l)
+		if i == 0 {
+			faultpoint.Hit("release-after-first-unlink")
+		}
+	}
+	faultpoint.Hit("release-before-released")
+	if len(res.Preserved) == 0 {
+		res.Complete = true
+		if err := appendRec(j, "ROOTS_RELEASED", "release", map[string]any{"links": links}); err != nil {
+			return res, err
+		}
+	} else if err := appendRec(j, "RECOVERY", "release", map[string]any{
+		"decision": "release-incomplete", "preserved": res.Preserved,
+	}); err != nil {
+		return res, err
+	}
+	res.Cleanup, err = m.CleanupTemporary(j)
+	if err != nil {
+		return res, err
+	}
+	res.DirGone = m.removeDirIfEmpty(id)
+	return res, nil
+}
+
+// removeOwnLinkAny removes link if it is Strata's own link to path, in
+// whichever controller-owned directory below StateDir it is.
+func (m *Manager) removeOwnLinkAny(link, path string) error {
+	d, err := openChain(m.StateDir, m.UID, relComponents(m.StateDir, filepath.Dir(link))...)
+	if errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer d.close()
+	name := filepath.Base(link)
+	e, err := d.inspect(name)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !e.Exists:
+		// Already absent (perhaps unlinked by an earlier, interrupted
+		// release whose fsync didn't happen): make the absence durable.
+	case !e.isOwnLink(m.UID, path):
+		return errNotOurs
+	default:
+		faultpoint.Hit("release-before-unlink")
+		if err := syscall.Unlinkat(d.fd, name); err != nil && !errors.Is(err, syscall.ENOENT) {
+			return fmt.Errorf("unlinkat %s: %w", link, err)
+		}
+		faultpoint.Hit("release-after-unlink")
+	}
+	if err := m.fsyncDir(d); err != nil {
+		return err
+	}
+	faultpoint.Hit("release-after-dir-fsync")
+	return nil
+}
+
+func (m *Manager) removeDirIfEmpty(id string) bool {
+	d, err := openChain(m.StateDir, m.UID, "gcroots", "inputs")
+	if err != nil {
+		return false
+	}
+	defer d.close()
+	const atRemoveDir = 0x200
+	p, err := syscall.BytePtrFromString(id)
+	if err != nil {
+		return false
+	}
+	// unlinkat(2) with AT_REMOVEDIR: removes only an empty directory.
+	_, _, e := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(d.fd), uintptr(unsafePointer(p)), atRemoveDir)
+	if e != 0 {
+		return errors.Is(e, syscall.ENOENT)
+	}
+	_ = d.sync()
+	return true
+}
+
+// Cleanup is the temporary-link cleanup status (§11.7).
+type Cleanup struct {
+	Removed   []string `json:"removed"`
+	Remaining []string `json:"remaining"` // names matching the temporary grammar, kept
+	Unknown   []string `json:"unknown"`   // other entries (not candidates), kept
+	Complete  bool     `json:"complete"`
+}
+
+var tmpSuffix = regexp.MustCompile(`^\.tmp-(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$`)
+
+const (
+	pidMaxLimit = 4194304
+	randMax     = 2147483647
+)
+
+// CleanupTemporary removes Nix's temporary links (`<Lk>.tmp-<pid>-<n>`)
+// in the build's own input directory that are confidently attributable to
+// this build (§11.7): the name is a base of one of this build's
+// ROOT_INTENT links plus exactly that suffix; the entry is a symlink owned
+// by the controller whose target is exactly that intent's path. A
+// candidate is renamed (RENAME_NOREPLACE) to a private name, re-inspected
+// (same inode, still the same link), and only then unlinked; if it changed
+// in between it is renamed back and kept. Nothing else is removed.
+// TMP_CLEANUP is journaled.
+func (m *Manager) CleanupTemporary(j *buildjournal.Journal) (Cleanup, error) {
+	id, err := buildID(j)
+	if err != nil {
+		return Cleanup{}, err
+	}
+	r := m.replay(j)
+	bases := map[string]string{} // base name → intended path
+	for _, l := range r.order {
+		s := r.links[l]
+		if s.Kind == KindInput && filepath.Dir(l) == filepath.Join(m.StateDir, "gcroots", "inputs", id) {
+			bases[filepath.Base(l)] = s.Path
+		}
+	}
+	c := Cleanup{Removed: []string{}, Remaining: []string{}, Unknown: []string{}}
+	d, ok, err := m.openInputDirMaybe(id)
+	if err != nil {
+		return c, err
+	}
+	if ok {
+		defer d.close()
+		names, err := d.names()
+		if err != nil {
+			return c, err
+		}
+		sort.Strings(names)
+		paths := map[string]bool{}
+		for _, p := range bases {
+			paths[p] = true
+		}
+		for _, name := range names {
+			if strings.HasPrefix(name, privatePrefix) {
+				// Left by a cleanup interrupted between its rename and
+				// unlink: removed only if it is still the same attributed link.
+				if m.removePrivate(d, name, paths) {
+					c.Removed = append(c.Removed, name)
+				} else {
+					c.Remaining = append(c.Remaining, name)
+				}
+				continue
+			}
+			base, path, matched := attribute(name, bases)
+			switch {
+			case bases[name] != "":
+				continue // a logical link: not a cleanup matter
+			case !matched:
+				if looksTemporary(name) {
+					c.Remaining = append(c.Remaining, name)
+				} else {
+					c.Unknown = append(c.Unknown, name)
+				}
+				continue
+			}
+			_ = base
+			if m.removeTemporary(d, name, path) {
+				c.Removed = append(c.Removed, name)
+				faultpoint.Hit("cleanup-after-first-remove")
+			} else {
+				c.Remaining = append(c.Remaining, name)
+			}
+		}
+	}
+	c.Complete = len(c.Remaining) == 0
+	if len(c.Removed) == 0 && sameCleanup(r.lastCleanup, c) {
+		return c, nil // nothing changed since the last record: idempotent, no new record
+	}
+	if err := appendRec(j, "TMP_CLEANUP", "release", map[string]any{
+		"removed": c.Removed, "remaining": c.Remaining, "unknown": c.Unknown, "complete": c.Complete,
+	}); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// attribute matches name against `<base>.tmp-<pid>-<n>` for a known base.
+func attribute(name string, bases map[string]string) (string, string, bool) {
+	i := strings.LastIndex(name, ".tmp-")
+	if i <= 0 {
+		return "", "", false
+	}
+	base, suffix := name[:i], name[i:]
+	path, ok := bases[base]
+	if !ok {
+		return "", "", false
+	}
+	m := tmpSuffix.FindStringSubmatch(suffix)
+	if m == nil {
+		return "", "", false
+	}
+	pid, err1 := strconv.ParseUint(m[1], 10, 64)
+	n, err2 := strconv.ParseUint(m[2], 10, 64)
+	if err1 != nil || err2 != nil || pid == 0 || pid >= pidMaxLimit || n > randMax {
+		return "", "", false
+	}
+	return base, path, true
+}
+
+// looksTemporary: a name with a ".tmp" component that wasn't attributed;
+// reported as remaining (incomplete cleanup) rather than unknown.
+func looksTemporary(name string) bool { return strings.Contains(name, ".tmp-") }
+
+func (m *Manager) removeTemporary(d dir, name, path string) bool {
+	e, err := d.inspect(name)
+	if err != nil || !e.isOwnLink(m.UID, path) {
+		return false
+	}
+	if m.beforeRemove != nil {
+		m.beforeRemove(name)
+	}
+	private := fmt.Sprintf("%s%d", privatePrefix, e.Ino)
+	if err := renameNoReplaceAt(d.fd, name, private); err != nil {
+		return false
+	}
+	e2, err := d.inspect(private)
+	if err != nil || e2.Ino != e.Ino || !e2.isOwnLink(m.UID, path) {
+		_ = renameNoReplaceAt(d.fd, private, name) // put it back; never clobbers
+		return false
+	}
+	faultpoint.Hit("cleanup-after-rename")
+	if err := syscall.Unlinkat(d.fd, private); err != nil {
+		_ = renameNoReplaceAt(d.fd, private, name)
+		return false
+	}
+	return d.sync() == nil
+}
+
+const privatePrefix = ".strata-rm-"
+
+// removePrivate removes a leftover private name: a controller-owned symlink
+// whose inode is the one in its name and whose target is one of this
+// build's intended paths.
+func (m *Manager) removePrivate(d dir, name string, paths map[string]bool) bool {
+	ino, err := strconv.ParseUint(strings.TrimPrefix(name, privatePrefix), 10, 64)
+	if err != nil {
+		return false
+	}
+	e, err := d.inspect(name)
+	if err != nil || !e.Exists || !e.Symlink || e.Owner != m.UID || e.Ino != ino || !paths[e.Target] {
+		return false
+	}
+	if err := syscall.Unlinkat(d.fd, name); err != nil {
+		return false
+	}
+	return d.sync() == nil
+}
+
+func sameCleanup(last *buildjournal.Record, c Cleanup) bool {
+	if last == nil {
+		return len(c.Remaining) == 0 && len(c.Unknown) == 0
+	}
+	eq := func(a, b []string) bool { return strings.Join(a, "\x00") == strings.Join(b, "\x00") }
+	return eq(last.Strs("remaining"), c.Remaining) && eq(last.Strs("unknown"), c.Unknown) && last.Bool("complete") == c.Complete
+}
+
+// appendRec appends one journal record (wrapped error).
+func appendRec(j *buildjournal.Journal, typ, step string, p map[string]any) error {
+	if _, err := j.Append(typ, step, 0, p); err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	return nil
+}

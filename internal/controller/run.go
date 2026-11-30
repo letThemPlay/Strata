@@ -18,6 +18,7 @@ import (
 	"github.com/letthemplay/Strata/internal/agent/client"
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/gitops"
+	"github.com/letthemplay/Strata/internal/nixexec"
 	"github.com/letthemplay/Strata/internal/version"
 )
 
@@ -83,7 +84,10 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		return err //nolint:wrapcheck // The message names the setting.
 	}
 	agentClient := &client.Client{Socket: agentSocket}
-	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second}
+	// The controller's nixGate (§2.2): every Nix operation it starts or
+	// requests takes it in its policy's mode.
+	gate := &nixexec.Gate{}
+	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second, Gate: gate}
 	c := &Controller{
 		Config: cfg, Repo: repo, Log: logger,
 		Eval:       evaluator,

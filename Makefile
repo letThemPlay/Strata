@@ -35,12 +35,14 @@ build: ## Build all binaries into ./bin
 	done
 
 .PHONY: test
-test: ## Run Go unit tests
+test: ## Run Go unit tests (and, in test builds, the host-build API handlers before 5b-8 and the fault points)
 	go test ./...
+	go test -tags faultinject ./internal/controller/ ./internal/buildctl/ ./internal/faultpoint/
 
 .PHONY: test-race
 test-race: ## Run Go unit tests with the race detector (requires cgo)
 	CGO_ENABLED=1 go test -race ./...
+	CGO_ENABLED=1 go test -race -tags faultinject ./internal/controller/ ./internal/buildctl/ ./internal/faultpoint/
 
 .PHONY: fmt
 fmt: ## Format Go and Nix sources

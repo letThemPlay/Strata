@@ -280,8 +280,26 @@ let
   gsvc = gitops.config.systemd.services.strata-controller;
   gconf = gitops.config.strata.gitops.settings;
   gitopsFails = msg: g: hasFailure msg (gitopsWith g);
+  attested = gitopsWith (sshGitops // { nixAttestation.enable = true; });
+  attestDaemon = attested.config.systemd.services.nix-daemon.serviceConfig;
+  plainDaemon = gitops.config.systemd.services.nix-daemon.serviceConfig;
+  strataHostBin = lib.getExe' attested.config.strata.package "strata-host";
+  kernelIdentity = builtins.fromJSON (
+    builtins.unsafeDiscardStringContext gitops.config.environment.etc."strata/kernel-identity.json".text
+  );
 
   cases = {
+    # ---- gitops: declared kernel identity (N35) ----
+    "gitops declares the configured kernel's identity" =
+      kernelIdentity == {
+        schema = "strata-kernel-identity/1";
+        release = gitops.config.boot.kernelPackages.kernel.modDirVersion;
+        machine = pkgs.stdenv.hostPlatform.uname.processor;
+        package = "${gitops.config.boot.kernelPackages.kernel}";
+      };
+    "the kernel identity is not declared without gitops" =
+      !(host.config.environment.etc ? "strata/kernel-identity.json");
+
     # ---- full host ----
     "full static host has no failed assertions" = failedAssertions host == [ ];
     "full DHCP host has no failed assertions" = failedAssertions dhcpHost == [ ];
@@ -595,6 +613,55 @@ let
 
     # ---- gitops ----
     "gitops: a valid ssh configuration has no failed assertions" = failedAssertions gitops == [ ];
+    "nix attestation: off by default; nix-daemon unchanged" =
+      !gitops.config.strata.gitops.nixAttestation.enable
+      && !(plainDaemon ? ExecStartPost)
+      && !(plainDaemon ? ExecStopPost)
+      && (plainDaemon.Type or null) != "exec"
+      && !(lib.any (lib.hasInfix "strata-nix-attest") gitops.config.systemd.tmpfiles.rules);
+    "nix attestation: enabled has no failed assertions" = failedAssertions attested == [ ];
+    "nix attestation: Type=exec, producer as ExecStartPost, invalidation as ExecStopPost" =
+      let
+        produce = "-${strataHostBin} nix-attest --nix-package ${attested.config.nix.package.out} --systemctl ${attested.config.systemd.package}/bin/systemctl --dir /run/strata-nix-attest";
+      in
+      attestDaemon.Type == "exec"
+      && attestDaemon.ExecStartPost == [ produce ]
+      && attestDaemon.ExecStopPost == [ "${produce} --invalidate" ];
+    "nix attestation: directory root:strata-controller 0750" =
+      lib.elem "d /run/strata-nix-attest 0750 root strata-controller -" attested.config.systemd.tmpfiles.rules;
+    "nix attestation: the producer runs as root (no User on nix-daemon)" =
+      !(attestDaemon ? User) && !(attestDaemon ? DynamicUser);
+    "nix attestation: the controller is not made a trusted Nix user" =
+      !(lib.elem "strata-controller" attested.config.nix.settings.trusted-users)
+      && !(lib.elem "@strata-controller" attested.config.nix.settings.trusted-users)
+      && !(lib.elem "@strata-operators" attested.config.nix.settings.trusted-users)
+      && attested.config.systemd.services.strata-controller.serviceConfig.User == "strata-controller";
+    "nix attestation: the directory is read-only and fixed" =
+      throws
+        (gitopsWith (
+          sshGitops
+          // {
+            nixAttestation = {
+              enable = true;
+              directory = "/tmp/x";
+            };
+          }
+        )).config.strata.gitops.nixAttestation.directory;
+    "nix attestation: requires gitops" = hasFailure "requires strata.gitops.enable" (hostWith [
+      static
+      { strata.gitops.nixAttestation.enable = true; }
+    ]);
+    "nix attestation: requires nix" = hasFailure "requires nix.enable" (hostWith [
+      static
+      {
+        strata.gitops = sshGitops // {
+          enable = true;
+          trustedSigners = [ signer ];
+          nixAttestation.enable = true;
+        };
+        nix.enable = false;
+      }
+    ]);
     "gitops: the controller runs as its own user, in strata-operators" =
       gsvc.serviceConfig.User == "strata-controller"
       && lib.elem "strata-operators" gitops.config.users.users.strata-controller.extraGroups
@@ -650,6 +717,24 @@ let
           )).config.strata.gitops.settings;
       in
       s.autoApply == "safe" && s.keepDeployments == 50;
+    "gitops: host builds are configured only with the daemon attestation (5b-7)" =
+      let
+        h = attested.config.strata.gitops.settings.hostBuild;
+        n = attested.config.nix.package.out;
+      in
+      !(gconf ? hostBuild)
+      &&
+        h == {
+          nixClient = "${n}/bin/nix";
+          nixPackage = "${n}";
+          systemctl = "${attested.config.systemd.package}/bin/systemctl";
+        }
+      # The controller's sandbox is the same with host builds configured.
+      && attested.config.systemd.services.strata-controller.serviceConfig.ProtectProc == "invisible"
+      &&
+        attested.config.systemd.services.strata-controller.serviceConfig.SystemCallFilter
+        == gsvc.serviceConfig.SystemCallFilter
+      && attested.config.systemd.services.strata-controller.serviceConfig.CapabilityBoundingSet == "";
     "gitops: the agent knows the controller" =
       lib.hasInfix "--controller-user strata-controller" gitops.config.systemd.services.strata-agent.serviceConfig.ExecStart
       && !(lib.hasInfix "--controller-user"

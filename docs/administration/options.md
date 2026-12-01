@@ -287,6 +287,7 @@ evaluation. systemd-boot keeps at most 10 generations
 | Path / unit | Content |
 |---|---|
 | `/etc/strata/node.json` | `{"apiVersion": "node.strata.dev/v1alpha1", "id": ..., "role": ...}` |
+| `/etc/strata/kernel-identity.json` | With `strata.gitops.enable`: `{"schema": "strata-kernel-identity/1", "release", "machine", "package"}` of the **configured** kernel (store content). Used only by the experimental PR 5b lock observation (T4), which also requires the running kernel's build-id to match a verified build; it is not proof of the running kernel. |
 | `strata-agent.service` | Discovers hardware at start, every minute, and on `systemctl reload`. Changes are logged at info level. |
 | `/var/lib/strata/hardware.json` | Hardware report, `apiVersion: hardware.strata.dev/v1alpha1`. Root-readable only. |
 | `/etc/systemd/network/10-strata-management.network` | Management interface configuration. |

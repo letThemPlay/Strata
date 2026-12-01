@@ -224,8 +224,12 @@ func TestEvaluateNoWaitAndErrors(t *testing.T) {
 	if code, _, errOut := host(t, socket, "status", "--node", "hv-02"); code != cli.ExitError || !strings.Contains(errOut, "no such node") {
 		t.Errorf("unknown node: %d %s", code, errOut)
 	}
-	if code, _, _ := host(t, socket, "build"); code != cli.ExitUsage {
+	if code, _, _ := host(t, socket, "activate"); code != cli.ExitUsage {
 		t.Errorf("unknown command: %d", code)
+	}
+	// Host builds before 5b-8: the routes are not served (404).
+	if code, _, errOut := host(t, socket, "build"); code != cli.ExitError || !strings.Contains(errOut, "aren't enabled") {
+		t.Errorf("build without the routes: %d %s", code, errOut)
 	}
 	if code, _, _ := host(t, socket, "status", "extra"); code != cli.ExitUsage {
 		t.Errorf("extra argument: %d", code)

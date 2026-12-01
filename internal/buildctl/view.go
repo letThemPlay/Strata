@@ -1,0 +1,386 @@
+//go:build linux && (amd64 || arm64)
+
+package buildctl
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/letthemplay/Strata/internal/buildjournal"
+	"github.com/letthemplay/Strata/internal/hostbuild"
+	"github.com/letthemplay/Strata/internal/hostroots"
+)
+
+// RecordFile is the materialized view of a build (§12.1): derived from the
+// journal, never authoritative.
+const RecordFile = "record.json"
+
+// Messages (§13.2, §14).
+const (
+	UncertainNote = "UNCERTAIN: Nix may have built and registered outputs; nothing was retried or removed. " +
+		"An output path valid in the store does not establish that the build succeeded."
+	ResolvedNote = "resolved: termination was established at resolution and the build's roots were released; it stays UNCERTAIN, never SUCCEEDED"
+)
+
+// Record is a build's full record (§13.2 retrieve).
+type Record struct {
+	Summary
+	Identity     *buildjournal.Identity    `json:"identity,omitempty"`
+	RequestedBy  string                    `json:"requestedBy,omitempty"`
+	States       []StateTime               `json:"states"`
+	Refusal      *RefusalView              `json:"refusal,omitempty"`
+	Plan         *PlanView                 `json:"plan,omitempty"`
+	DryRun       *DryRunView               `json:"dryRun,omitempty"`
+	FinalCheck   bool                      `json:"finalCheck"`
+	NoOp         bool                      `json:"noop"`
+	Realization  string                    `json:"realization"`
+	Evidence     *EvidenceView             `json:"evidence,omitempty"`
+	Class        *hostbuild.Classification `json:"classification,omitempty"`
+	RootReports  []hostroots.RootReport    `json:"rootReports"`
+	Resolution   *ResolutionView           `json:"resolution,omitempty"`
+	Note         string                    `json:"note,omitempty"`
+	JournalHead  *JournalHead              `json:"journalHead,omitempty"`
+	JournalError string                    `json:"journalCorrupt,omitempty"`
+}
+
+// RefusalView is the refusal that ended a build before BUILDING.
+type RefusalView struct {
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
+}
+
+// PlanView summarizes the plan.
+type PlanView struct {
+	ID       string `json:"id"`
+	N        int    `json:"plans"`
+	BuildSet int    `json:"buildSet"`
+	Frontier int    `json:"frontier"`
+}
+
+// DryRunView is the dry-run result.
+type DryRunView struct {
+	EqualsB bool   `json:"equalsB"`
+	Empty   bool   `json:"empty"`
+	Sha256  string `json:"sha256"`
+}
+
+// EvidenceView names the committed evidence.
+type EvidenceView struct {
+	Kind   string `json:"kind"` // realization | noop
+	N      int64  `json:"n"`
+	Sha256 string `json:"sha256"`
+}
+
+// ResolutionView is a resolution.
+type ResolutionView struct {
+	Conclusion    string `json:"conclusion"`
+	Sha256        string `json:"sha256"`
+	RootsReleased bool   `json:"rootsReleased"`
+}
+
+// JournalHead is the last record.
+type JournalHead struct {
+	Seq  int64  `json:"seq"`
+	Hash string `json:"hash"`
+}
+
+func (m *Manager) summary(j *buildjournal.Journal) (Summary, error) {
+	r, err := m.record(j)
+	return r.Summary, err
+}
+
+// record derives the record from the journal and committed files only.
+func (m *Manager) record(j *buildjournal.Journal) (Record, error) {
+	reg, err := j.Registration()
+	if err != nil {
+		return Record{}, fmt.Errorf("registration: %w", err)
+	}
+	v := replay(j)
+	r := Record{Summary: Summary{
+		ID: reg.BuildID, State: v.state, Outcome: v.outcome, Resolved: v.resolution != nil,
+		OutPath: reg.OutPath, CreatedAt: v.createdAt, CompletedAt: v.completedAt,
+	}, States: v.stateTimes, FinalCheck: v.finalCheck, NoOp: v.noop != nil || v.noopFinal}
+	if r.States == nil {
+		r.States = []StateTime{}
+	}
+	if id := reg.Identity; id != nil {
+		r.Identity, r.Node, r.Commit, r.Tree, r.FlakeLock = id, id.Node, id.Commit, id.Tree, id.FlakeLock
+	}
+	if reg.RequesterUID != nil {
+		r.RequestedBy = fmt.Sprintf("uid:%d", *reg.RequesterUID)
+	}
+	if v.terminal && v.refusal {
+		r.Refusal = &RefusalView{Code: v.outcome, Reason: v.reason}
+	}
+	if plan, err := loadPlan(j); err == nil {
+		r.Plan = &PlanView{ID: plan.PlanID, N: v.planN, BuildSet: len(plan.BuildSet), Frontier: len(plan.Frontier)}
+	}
+	if d := v.dryRun; d != nil {
+		r.DryRun = &DryRunView{EqualsB: d.Bool("equalsB"), Empty: d.Bool("empty"), Sha256: d.Str("sha256")}
+	}
+	switch {
+	case !v.gate:
+		r.Realization = "not-started"
+	case v.clientExit:
+		r.Realization = "completed"
+	default:
+		r.Realization = "uncertain"
+	}
+	switch {
+	case v.evidenceN > 0:
+		r.Evidence = &EvidenceView{Kind: "realization", N: v.evidenceN, Sha256: v.evidenceSha}
+		if data, err := readCommitted(j.Dir(), "evidence", v.evidenceN, v.evidenceSha); err == nil {
+			if ev, err := hostbuild.DecodeEvidence(data); err == nil {
+				c := hostbuild.Classify(ev)
+				r.Class = &c
+			}
+		}
+	case v.noop != nil:
+		n, _ := v.noop.Payload["n"].(int64)
+		r.Evidence = &EvidenceView{Kind: "noop", N: n, Sha256: v.noop.Str("sha256")}
+	}
+	if rep, err := m.Roots.Status(j); err == nil {
+		r.RootReports = rep.Roots
+	}
+	if r.RootReports == nil {
+		r.RootReports = []hostroots.RootReport{}
+	}
+	r.Roots = rootsSummary(r.RootReports)
+	if v.resolution != nil {
+		r.Resolution = &ResolutionView{Conclusion: v.resolution.Str("conclusion"), Sha256: v.resolution.Str("sha256"), RootsReleased: v.resolvedReleased}
+	}
+	switch {
+	case v.terminalState == hostbuild.StateUncertain && v.resolution != nil:
+		r.Note = ResolvedNote
+	case v.terminalState == hostbuild.StateUncertain:
+		r.Note = UncertainNote
+	case v.noop != nil && v.terminalState == hostbuild.StateSucceeded:
+		r.Note = NoopNote
+	}
+	if c := j.Corrupt(); c != "" {
+		r.JournalError, r.State = c, "UNCERTAIN"
+		r.Note = "journal-corrupt: treated as unresolved UNCERTAIN; it blocks admission (§12.3)"
+	}
+	return r, nil
+}
+
+func rootsSummary(rs []hostroots.RootReport) string {
+	n := map[string]int{}
+	for _, r := range rs {
+		n[r.State]++
+	}
+	if len(n) == 0 {
+		return "none"
+	}
+	var parts []string
+	for _, s := range []string{"created", "unresolved", "released", "failed"} {
+		if n[s] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n[s], s))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// Show returns a build's record with its journal head (read-only).
+func (m *Manager) Show(id string) (Record, error) {
+	j, err := m.journal(id)
+	if err != nil {
+		return Record{}, err
+	}
+	r, err := m.record(j)
+	if err != nil {
+		return r, err
+	}
+	if recs := j.Records(); len(recs) > 0 {
+		last := recs[len(recs)-1]
+		r.JournalHead = &JournalHead{Seq: last.Seq, Hash: last.Hash}
+	}
+	return r, nil
+}
+
+// List returns summaries newest first: at most limit, older than before.
+func (m *Manager) List(limit int, before string) ([]Summary, string, error) {
+	if limit < 1 || limit > 100 {
+		return nil, "", refuse("invalid", "limit must be 1–100")
+	}
+	if before != "" && !hostbuild.ValidBuildID(before) {
+		return nil, "", refuse("invalid", "invalid build ID %q", before)
+	}
+	m.mu.Lock()
+	js := m.allLocked()
+	m.mu.Unlock()
+	js = newestFirst(js)
+	out := []Summary{}
+	next := ""
+	skipping := before != ""
+	for _, j := range js {
+		id := filepath.Base(j.Dir())
+		if skipping {
+			skipping = id != before
+			continue
+		}
+		if len(out) == limit {
+			next = out[len(out)-1].ID
+			break
+		}
+		s, err := m.summary(j)
+		if err != nil {
+			s = Summary{ID: id, State: "UNCERTAIN", Outcome: "unreadable"}
+		}
+		out = append(out, s)
+	}
+	return out, next, nil
+}
+
+// Status is the configuration resource's build part (§13.2).
+type Status struct {
+	Current       *Summary            `json:"current"`
+	LastSucceeded *Summary            `json:"lastSucceeded"`
+	Admission     hostbuild.Admission `json:"admission"`
+}
+
+// Status returns the current and last SUCCEEDED builds and admission.
+func (m *Manager) Status() Status {
+	var st Status
+	adm, err := m.Admission()
+	if err != nil {
+		adm = hostbuild.Admission{State: hostbuild.AdmissionBlocked, Reason: "admission can't be decided: " + err.Error()}
+	}
+	st.Admission = adm
+	list, _, _ := m.List(100, "")
+	for i := range list {
+		s := list[i]
+		if st.Current == nil {
+			st.Current = &s
+		}
+		if s.State == hostbuild.StateSucceeded && st.LastSucceeded == nil {
+			st.LastSucceeded = &s
+		}
+	}
+	return st
+}
+
+// materialize rewrites record.json from the journal (temporary, fsync,
+// rename, directory fsync). A failure is logged: record.json is never
+// authoritative.
+func (m *Manager) materialize(j *buildjournal.Journal) {
+	b, err := m.recordBytes(j)
+	if err == nil {
+		err = writeFile(j.Dir(), RecordFile, b)
+	}
+	if err != nil {
+		m.log().Warn("record.json not written", "build", filepath.Base(j.Dir()), "error", err)
+	}
+}
+
+func (m *Manager) recordBytes(j *buildjournal.Journal) ([]byte, error) {
+	r, err := m.record(j)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encoding record: %w", err)
+	}
+	return append(b, '\n'), nil
+}
+
+// recordCurrent reports whether record.json equals the journal's replay.
+func (m *Manager) recordCurrent(j *buildjournal.Journal) bool {
+	want, err := m.recordBytes(j)
+	if err != nil {
+		return false
+	}
+	got, err := os.ReadFile(filepath.Join(j.Dir(), RecordFile))
+	return err == nil && bytes.Equal(got, want)
+}
+
+func writeFile(dir, name string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	_, werr := tmp.Write(data)
+	serr := tmp.Sync()
+	cerr := tmp.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
+		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return syncDir(dir)
+}
+
+// Recover is startup recovery of every build (§2, §11.5, §12.3–12.4),
+// before the API is served: each journal is verified (torn tails
+// quarantined); realization is settled (Path B); a committed no-op is
+// completed; roots are settled; record.json is regenerated where it
+// differs (RECOVERY); then retention. It never re-runs a build and never
+// moves one to SUCCEEDED except from committed evidence.
+func (m *Manager) Recover(ctx context.Context) error {
+	m.mu.Lock()
+	m.base = ctx
+	if m.journals == nil {
+		m.journals = map[string]*buildjournal.Journal{}
+	}
+	m.mu.Unlock()
+	ents, err := os.ReadDir(m.buildsDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("builds: %w", err)
+	}
+	for _, e := range ents {
+		id := e.Name()
+		if !e.IsDir() || !hostbuild.ValidBuildID(id) {
+			continue
+		}
+		j, ver, err := buildjournal.Open(filepath.Join(m.buildsDir(), id), m.now, m.BootID)
+		if err != nil {
+			// Unreadable registration or journal: can't be loaded; the
+			// domain is blocked by refusing every admission (fail closed).
+			return fmt.Errorf("build %s: %w", id, err)
+		}
+		if ver.Quarantined != "" {
+			m.log().WarnContext(ctx, "host build: torn journal tail quarantined", "build", id, "file", ver.Quarantined)
+		}
+		m.mu.Lock()
+		m.journals[id] = j
+		m.mu.Unlock()
+		if j.Corrupt() != "" {
+			m.log().WarnContext(ctx, "host build journal corrupt: blocks admission", "build", id, "reason", j.Corrupt())
+			continue
+		}
+		if _, err := m.Exec.Recover(j); err != nil {
+			return fmt.Errorf("build %s: realization recovery: %w", id, err)
+		}
+		if err := m.completeNoop(j); err != nil {
+			m.log().WarnContext(ctx, "host build: committed no-op not completed", "build", id, "error", err)
+		}
+		if _, err := m.Roots.Recover(ctx, j); err != nil {
+			return fmt.Errorf("build %s: root recovery: %w", id, err)
+		}
+		if !m.recordCurrent(j) {
+			if _, statErr := os.Stat(filepath.Join(j.Dir(), RecordFile)); statErr == nil {
+				if _, err := j.Append("RECOVERY", "recovery", 0, map[string]any{
+					"decision": "record-regenerated", "observed": "record.json differed from the journal's replay",
+				}); err != nil {
+					return fmt.Errorf("build %s: %w", id, err)
+				}
+			}
+			m.materialize(j)
+		}
+	}
+	m.retention()
+	return nil
+}

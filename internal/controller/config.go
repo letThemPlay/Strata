@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -37,6 +38,20 @@ type Config struct {
 	// KeepDeployments is how many finished deployment records to keep; 0
 	// keeps all.
 	KeepDeployments int `json:"keepDeployments,omitempty"`
+	// HostBuild configures host builds (5b-7); absent: not configured.
+	HostBuild *HostBuildConfig `json:"hostBuild,omitempty"`
+}
+
+// HostBuildConfig is what host builds need from the host: the Nix client
+// the controller runs (resolved and verified, §5.3 guard 6), and the
+// configured Nix package and systemctl the daemon attestation reader uses
+// (§10.5). Written by the NixOS module with strata.gitops.nixAttestation.
+type HostBuildConfig struct {
+	NixClient  string `json:"nixClient"`
+	NixPackage string `json:"nixPackage"`
+	Systemctl  string `json:"systemctl"`
+	// DeadlineSeconds bounds the build client (default 4 hours).
+	DeadlineSeconds int `json:"deadlineSeconds,omitempty"`
 }
 
 var (
@@ -85,6 +100,16 @@ func (c Config) Check() error {
 	}
 	if c.KeepDeployments < 0 {
 		errs = append(errs, errors.New("keepDeployments: must not be negative"))
+	}
+	if h := c.HostBuild; h != nil {
+		for name, p := range map[string]string{"nixClient": h.NixClient, "nixPackage": h.NixPackage, "systemctl": h.Systemctl} {
+			if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+				errs = append(errs, fmt.Errorf("hostBuild.%s: %q is not a clean absolute path", name, p))
+			}
+		}
+		if h.DeadlineSeconds < 0 {
+			errs = append(errs, errors.New("hostBuild.deadlineSeconds: must not be negative"))
+		}
 	}
 	return errors.Join(errs...)
 }

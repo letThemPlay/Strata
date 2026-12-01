@@ -18,6 +18,7 @@ import (
 	"github.com/letthemplay/Strata/internal/agent/client"
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/gitops"
+	"github.com/letthemplay/Strata/internal/nixexec"
 	"github.com/letthemplay/Strata/internal/version"
 )
 
@@ -83,7 +84,10 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		return err //nolint:wrapcheck // The message names the setting.
 	}
 	agentClient := &client.Client{Socket: agentSocket}
-	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second}
+	// The controller's nixGate (§2.2): every Nix operation it starts or
+	// requests takes it in its policy's mode.
+	gate := &nixexec.Gate{}
+	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second, Gate: gate}
 	c := &Controller{
 		Config: cfg, Repo: repo, Log: logger,
 		Eval:       evaluator,
@@ -95,10 +99,23 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		Version:    version.Get().Version,
 	}
 
+	if cfg.HostBuild != nil {
+		c.Builds = newBuilds(c, *cfg.HostBuild, stateDir, gate, logger) //nolint:contextcheck // wiring only; its closures run within later operations
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := c.Init(ctx); err != nil {
 		return err
+	}
+	// Host build startup recovery runs before the API is served (§2). If it
+	// can't complete, host builds stay unavailable (fail closed); the
+	// workload pipeline is unaffected.
+	if c.Builds != nil {
+		if err := c.Builds.Recover(ctx); err != nil {
+			logger.ErrorContext(ctx, "host build recovery failed: host builds are unavailable", "error", err)
+			c.Builds = nil
+		}
 	}
 	listener, err := agent.SystemdListener()
 	if err != nil {

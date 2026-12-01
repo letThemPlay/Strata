@@ -13,12 +13,22 @@ import (
 
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/ir"
+	"github.com/letthemplay/Strata/internal/nixattest"
+	"github.com/letthemplay/Strata/internal/nixexec"
 )
 
 // Subcommands returns the controller's subcommands. stdin is read by
 // `validate-ir -`.
 func Subcommands(stdin io.Reader) []cli.Subcommand {
-	return []cli.Subcommand{runCommand(), evalCommand(stdin, os.Stdout), {
+	return []cli.Subcommand{runCommand(), evalCommand(stdin, os.Stdout), nixattest.CheckCommand(), {
+		// The start gate's process (design addendum §9.1): started only by
+		// nixexec's StartRealization with a pipe on fd 3; it validates its
+		// arguments and runs Nix only after the release byte.
+		Name:    nixexec.GateCommand,
+		Usage:   "--client P --top D --link L (internal)",
+		Summary: "Internal: the host build start gate (not for direct use)",
+		Run:     func(_ context.Context, args []string, _, _ io.Writer) int { return nixexec.GateMain(args) },
+	}, {
 		Name:    "validate-ir",
 		Usage:   "FILE|-",
 		Summary: "Validate an IR document (nix eval --json .#nixosConfigurations.NODE.config.strata.ir)",

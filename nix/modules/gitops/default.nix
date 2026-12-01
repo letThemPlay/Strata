@@ -34,10 +34,22 @@ let
     knownHostsFile = "${knownHosts}";
     sshKey = "gitops-ssh-key";
   }
-  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; };
+  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; }
+  # Host builds (PR 5b stage 5b-7) need the attested nix-daemon: the client
+  # the controller runs and verifies, and what the attestation reader
+  # checks. The host-build API itself is enabled only in stage 5b-8.
+  // lib.optionalAttrs g.nixAttestation.enable {
+    hostBuild = {
+      nixClient = "${config.nix.package.out}/bin/nix";
+      nixPackage = "${config.nix.package.out}";
+      systemctl = "${config.systemd.package}/bin/systemctl";
+    };
+  };
   controllerConfig = pkgs.writeText "strata-controller.json" (builtins.toJSON g.settings);
 in
 {
+  imports = [ ./nix-attest.nix ];
+
   options.strata.gitops = {
     enable = lib.mkEnableOption "the Strata controller: declarative workloads from a Git repository";
 
@@ -161,6 +173,18 @@ in
       home = "/var/lib/strata-controller";
     };
     users.groups.strata-controller = { };
+
+    # The host's declared kernel (PR 5b, T4 kernel support guard N35): the
+    # configured kernel's release, machine and store path, as immutable,
+    # root-owned store content. The controller compares it with the running
+    # kernel's uname and build-id and with its verified support list; it is
+    # a declaration of the configured kernel, not proof of the running one.
+    environment.etc."strata/kernel-identity.json".text = builtins.toJSON {
+      schema = "strata-kernel-identity/1";
+      release = config.boot.kernelPackages.kernel.modDirVersion;
+      machine = pkgs.stdenv.hostPlatform.uname.processor;
+      package = "${config.boot.kernelPackages.kernel}";
+    };
 
     systemd = {
       sockets.strata-controller = {

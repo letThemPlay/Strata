@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/letthemplay/Strata/internal/buildctl"
+	"github.com/letthemplay/Strata/internal/hostbuild"
 )
 
 // Host evaluation states.
@@ -135,6 +138,20 @@ type HostEvaluation struct {
 	DrvPath         string         `json:"drvPath,omitempty"`
 	OutPath         string         `json:"outPath,omitempty"`
 	Error           string         `json:"error,omitempty"`
+	// NixClient is the resolved Nix executable that produced the result
+	// (N48 provenance). Internal: not part of the API (no API change).
+	NixClient string `json:"-"`
+}
+
+// resultKey is the identity of a successful evaluation: its source, node,
+// attribute and the Nix client that produced it. Results with different
+// keys are different results; one with the same key replaces the older.
+type resultKey struct {
+	commit, tree, flakeLock, node, target, nixClient string
+}
+
+func keyOf(e *HostEvaluation) resultKey {
+	return resultKey{e.Source.Commit, e.Source.Tree, e.Source.FlakeLock, e.Source.Node, e.Source.Target, e.NixClient}
 }
 
 // HostConfiguration is the host's configuration status
@@ -157,6 +174,16 @@ type HostConfiguration struct {
 	BootState          string          `json:"bootState"`
 	BootReason         string          `json:"bootReason,omitempty"`
 	Note               string          `json:"note"`
+	// Build and BuildAdmission are the host builds (§13.2); present only
+	// where the host-build API is enabled.
+	Build          *BuildStatus         `json:"build,omitempty"`
+	BuildAdmission *hostbuild.Admission `json:"buildAdmission,omitempty"`
+}
+
+// BuildStatus is the configuration resource's build part (§13.2).
+type BuildStatus struct {
+	Current       *buildctl.Summary `json:"current"`
+	LastSucceeded *buildctl.Summary `json:"lastSucceeded"`
 }
 
 // NodeInfo is a node the controller manages (GET /api/v1/nodes).
@@ -260,9 +287,17 @@ func (c *Controller) evaluateHost(ctx context.Context, id string, src SourceSnap
 		c.log().WarnContext(ctx, "host evaluation failed", "evaluation", id, "commit", src.Commit, "error", err)
 		return
 	}
-	ev.State, ev.DrvPath, ev.OutPath = HostEvalSucceeded, sys.DrvPath, sys.OutPath
+	ev.State, ev.DrvPath, ev.OutPath, ev.NixClient = HostEvalSucceeded, sys.DrvPath, sys.OutPath, sys.NixClient
 	ok := *ev
-	c.hostResults = append(c.hostResults, &ok)
+	k := keyOf(&ok)
+	kept := c.hostResults[:0]
+	for _, r := range c.hostResults {
+		if keyOf(r) != k {
+			kept = append(kept, r)
+		}
+	}
+	kept = append(kept, &ok)
+	c.hostResults = kept
 	if len(c.hostResults) > maxHostResults {
 		c.hostResults = c.hostResults[len(c.hostResults)-maxHostResults:]
 	}
@@ -291,7 +326,7 @@ func (c *Controller) runHostEvaluation(ctx context.Context, src *SourceSnapshot,
 	if err != nil {
 		var ee *EvalError
 		if errors.As(err, &ee) {
-			c.log().WarnContext(ctx, "host evaluation: nix failed", "commit", src.Commit, "nix", ee.Detail)
+			c.log().WarnContext(ctx, "host evaluation: nix failed", "commit", src.Commit, "nixError", ee.Detail)
 			if lastGoodLock != "" && lastGoodLock != lock {
 				return SystemEval{}, fmt.Errorf("commit %s changes flake.lock: its inputs are not on this host, and Strata does not fetch them yet (M4); apply it with nixos-rebuild first. Nix reported:\n%s",
 					short(src.Commit), ee.Cause())
@@ -303,6 +338,36 @@ func (c *Controller) runHostEvaluation(ctx context.Context, src *SourceSnapshot,
 		return SystemEval{}, err
 	}
 	return sys, nil
+}
+
+// ErrNoEvaluation is returned when no successful evaluation of the current
+// target by the requested Nix client exists; evaluate again.
+var ErrNoEvaluation = errors.New("no evaluation of the current target by this Nix client")
+
+// PlanningEvaluation returns the latest successful evaluation of the
+// current target that the Nix client `client` (a resolved executable
+// path, the verified planning client) produced (N48). A result produced
+// by any other client is never returned: the lookup key includes the
+// client, so a changed or replaced executable is a miss, not a reuse.
+// This is the only lookup a build plan may use (5b-7); the status
+// display's "desired" evaluation (HostStatus) is not planning input.
+func (c *Controller) PlanningEvaluation(client string) (HostEvaluation, error) {
+	c.mu.Lock()
+	target, _, _ := c.hostTarget()
+	c.mu.Unlock()
+	if client == "" {
+		return HostEvaluation{}, fmt.Errorf("%w: no client given", ErrNoEvaluation)
+	}
+	c.hostMu.Lock()
+	defer c.hostMu.Unlock()
+	for i := len(c.hostResults) - 1; i >= 0; i-- {
+		r := c.hostResults[i]
+		if r.State == HostEvalSucceeded && r.Source.Commit == target && r.Source.Node == c.Config.Node &&
+			r.Source.Target == c.systemTarget() && r.NixClient == client {
+			return *r, nil
+		}
+	}
+	return HostEvaluation{}, fmt.Errorf("%w (%s, %s)", ErrNoEvaluation, short(target), client)
 }
 
 // HostStatus returns the host's configuration status: the latest

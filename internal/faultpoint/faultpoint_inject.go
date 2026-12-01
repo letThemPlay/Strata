@@ -18,8 +18,15 @@ const Enabled = true
 
 // Hit kills the process if name is the configured fault point. With
 // STRATA_FAULTPOINT_ACTION=stop it stops the process instead (SIGSTOP), so
-// a test can cut the whole machine's power at exactly that point.
+// a test can cut the whole machine's power at exactly that point; with
+// "pause" it stops and resumes after SIGCONT.
 func Hit(name string) {
+	if os.Getenv("STRATA_FAULTPOINT") == name && os.Getenv("STRATA_FAULTPOINT_ACTION") == "pause" {
+		// pause: stop here, and continue normally after SIGCONT (a test
+		// changes the system at exactly this point).
+		_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+		return
+	}
 	if os.Getenv("STRATA_FAULTPOINT") == name {
 		sig := syscall.SIGKILL
 		if os.Getenv("STRATA_FAULTPOINT_ACTION") == "stop" {

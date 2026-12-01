@@ -102,6 +102,8 @@ type CheckResult struct {
 	Accepted     bool   `json:"accepted"`
 	Reason       string `json:"reason,omitempty"`
 	InvocationID string `json:"invocationId,omitempty"`
+	// MainPID is the attested daemon's main PID (the T2/T3 idle rule).
+	MainPID int `json:"mainPid,omitempty"`
 }
 
 // CheckCommand is `strata-controller check-nix-attestation`: the
@@ -152,7 +154,7 @@ func check(pkg, systemctl, path, group string) CheckResult {
 	if err != nil {
 		return CheckResult{Reason: err.Error()}
 	}
-	return CheckResult{Accepted: true, InvocationID: doc.InvocationID}
+	return CheckResult{Accepted: true, InvocationID: doc.InvocationID, MainPID: doc.MainPID}
 }
 
 // controllerIdentity is the running user's name and group names, and the

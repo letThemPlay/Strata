@@ -830,7 +830,7 @@ beyond what §8.2–§8.4 specify. Ready for review.
 This section's evidence is unchanged by the review; the statuses above are
 the review's decisions, not new measurements. The K6 *implementation*
 verification (production code, VM `nixos-host-roots`) is recorded in the
-implementation notes, Increments 8–12, not here.
+implementation notes, Increments 8–14, not here.
 
 ## 18. Kernel-source evidence for T4 (2026-11-29)
 

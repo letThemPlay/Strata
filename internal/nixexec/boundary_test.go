@@ -46,7 +46,8 @@ var launchSites = map[string]struct {
 	funcs  []string
 	reason string
 }{
-	"internal/nixexec":   {[]string{"execSpec"}, "the Nix execution boundary: every controller Nix process (§2.2)"},
+	"internal/nixexec": {[]string{"execSpec", "startGate"}, "the Nix execution boundary: every controller Nix process " +
+		"(§2.2); startGate starts the controller's own binary in gate mode (§9.1)"},
 	"internal/gitops":    {[]string{"git"}, "git and ssh for repository synchronization; no Nix"},
 	"internal/hostsetup": {[]string{"runCommand"}, "strata-host setup tools (pvs); runs as root, no Nix"},
 	"internal/install": {[]string{"execCommand", "HashPassword"}, "approved exception: the installer (live ISO, root, " +
@@ -143,11 +144,14 @@ func checkGoSource(pkg, name string, src []byte) []string {
 				}
 				p := local[id.Name]
 				switch {
+				case p == "os/exec" && x.Sel.Name == "Cmd" && pkg == "internal/nixexec":
+					// The boundary may hold *exec.Cmd values (BuildProcess);
+					// processes are still created only by its launch sites.
 				case p == "os/exec" && (x.Sel.Name == "Command" || x.Sel.Name == "CommandContext" || x.Sel.Name == "Cmd"):
 					if !launchOK || !allowedFunc(fn) {
 						bad(x, "starts a process (exec.%s) in %s, not an approved launch site", x.Sel.Name, fnName(fn))
 					}
-				case launchSelectors[p][x.Sel.Name]:
+				case launchSelectors[p][x.Sel.Name] && !execException(pkg, fn, p, x.Sel.Name):
 					bad(x, "starts or forks a process (%s.%s)", p, x.Sel.Name)
 				}
 			case *ast.BasicLit:
@@ -171,6 +175,12 @@ func checkGoSource(pkg, name string, src []byte) []string {
 		})
 	}
 	return out
+}
+
+// execException: the one approved execve, the start gate's replacement of
+// the gate process by the build client (nixexec gateExec, §9.1).
+func execException(pkg, fn, imp, sel string) bool {
+	return pkg == "internal/nixexec" && fn == "gateExec" && imp == "syscall" && sel == "Exec"
 }
 
 func fnName(fn string) string {
@@ -366,6 +376,13 @@ func TestBoundaryDetectsBypasses(t *testing.T) {
 	// An approved package launching from another function is detected too.
 	if v := checkGoSource("internal/gitops", "x.go", file(`"os/exec"`, `_ = exec.Command("git")`)); len(v) == 0 {
 		t.Error("launch outside gitops's approved function not detected")
+	}
+	// syscall.Exec is allowed only in nixexec's gateExec.
+	if v := checkGoSource("internal/nixexec", "x.go", file(`"syscall"`, `_ = syscall.Exec("/x", nil, nil)`)); len(v) != 1 {
+		t.Errorf("nixexec execve outside gateExec: %v", v)
+	}
+	if v := checkGoSource("internal/gitops", "x.go", []byte("package x\n\nimport \"syscall\"\n\nfunc gateExec() { _ = syscall.Exec(\"/x\", nil, nil) }\n")); len(v) != 1 {
+		t.Errorf("gateExec outside nixexec: %v", v)
 	}
 	// nixexec itself may name Nix, but not launch outside execSpec.
 	if v := checkGoSource("internal/nixexec", "x.go", file(`"os/exec"`, `_ = exec.Command("nix")`)); len(v) != 1 {

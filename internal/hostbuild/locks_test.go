@@ -323,6 +323,17 @@ func expect(t *testing.T, name string, got T4Observation, established bool, reas
 	}
 }
 
+// N51: T4 over an empty planned lock set is never established (accepted
+// 5b-3 semantics, unchanged): the empty build set is refused before
+// realization instead (hostexec.ErrEmptyBuildSet).
+func TestObserveT4EmptyPlanNotEstablished(t *testing.T) {
+	f := newFake(nil, locksText())
+	for name, plan := range map[string][]PlannedLock{"nil": nil, "empty": {}} {
+		o := ObserveT4(f, fxStore, plan, fxCfg())
+		expect(t, name, o, false, "empty planned lock set")
+	}
+}
+
 // Tests 1–5, 10: regular, symbolic-link and multi-output locks; held,
 // absent; foreign device; association by mount maj:min only.
 func TestObserveT4Matching(t *testing.T) {

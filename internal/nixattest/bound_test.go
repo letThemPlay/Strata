@@ -22,3 +22,17 @@ func TestRunOutputBound(t *testing.T) {
 		t.Errorf("within the bound: %q %v", out, err)
 	}
 }
+
+// TestParseInvocationID (N50): only a well-formed 128-bit ID is accepted
+// from `systemctl show -p InvocationID --value`.
+func TestParseInvocationID(t *testing.T) {
+	ok := strings.Repeat("0a", 16)
+	if id, err := ParseInvocationID(ok + "\n"); err != nil || id != ok {
+		t.Errorf("valid: %q %v", id, err)
+	}
+	for _, bad := range []string{"", "\n", ok + "\n\n", strings.Repeat("0A", 16), ok[:31], ok + "0", "InvocationID=" + ok, ok + " "} {
+		if id, err := ParseInvocationID(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad, id)
+		}
+	}
+}

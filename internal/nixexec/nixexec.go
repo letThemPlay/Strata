@@ -5,10 +5,10 @@
 // the verified Nix client (§5.3 guard 6).
 //
 // Every operation is one of the approved operations of policy.go (§2.2
-// rows 1–8), run under its policy: its gate mode, the version guard where
+// rows 1–9), run under its policy: its gate mode, the version guard where
 // required, a fixed executable, fixed arguments around strictly validated
-// values, a fixed environment and bounded output. Row 9 (realization) has
-// a policy and is not offered (stage 5b-6). No function here accepts an
+// values, a fixed environment and bounded output. Row 9 (realization) runs
+// only through the start gate (realize.go). No function here accepts an
 // executable path or free arguments from a caller, and there is no shell.
 // A source test (boundary_test.go) fails the build if another package
 // starts a Nix process or opens the daemon socket.
@@ -291,6 +291,9 @@ func (r *Runner) run(ctx context.Context, op Op, tool string, args []string, lim
 	}
 	if !p.VersionGuard {
 		return Result{}, fmt.Errorf("nixexec: %s has no version guard; Runner runs only guarded operations", op)
+	}
+	if p.StartsBuilders {
+		return Result{}, fmt.Errorf("%w: %s runs only through the start gate (StartRealization)", ErrUnknownOp, op)
 	}
 	bin, _, err := r.Client(ctx)
 	if err != nil {

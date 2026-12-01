@@ -110,8 +110,12 @@ func TestPolicyTable(t *testing.T) {
 	if !strings.Contains(Policies()[OpRegisterRoot].Monitor, "K5") {
 		t.Error("registration policy does not name the K5 contract")
 	}
-	if _, err := PolicyOf(OpRealize); !errors.Is(err, ErrUnknownOp) {
-		t.Errorf("realization offered: %v", err)
+	// Row 9 is offered only through the start gate: run refuses it.
+	if p, err := PolicyOf(OpRealize); err != nil || !p.StartsBuilders || p.Gate != BuildClient {
+		t.Errorf("realization policy: %+v %v", p, err)
+	}
+	if _, err := (&Runner{Gate: &Gate{}}).run(context.Background(), OpRealize, "nix-store", nil, 10, false); !errors.Is(err, ErrUnknownOp) {
+		t.Errorf("realization through run: %v", err)
 	}
 	if _, err := PolicyOf("nix-build"); !errors.Is(err, ErrUnknownOp) {
 		t.Errorf("unknown operation: %v", err)

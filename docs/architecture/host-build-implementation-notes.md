@@ -1034,6 +1034,209 @@ Authorised 2026-11-30 as a narrow corrective increment. Review decisions:
 - tokenisation by `unicode.IsSpace`;
 - any non-empty env `__noChroot` taken as true.
 
+## Increment 13: stage 5b-6 (realisation: start gate, monitor, T1–T4, evidence, recovery)
+
+Authorised 2026-11-30, started from the committed checkpoint `bdf9373` (clean tree; the committed tree is the one that passed the final 5b-4 gates). **Out of scope (5b-7):**
+- the target epoch and generation;
+- the protect → re-plan → dry-run → final-check orchestration and the BUILDING / FINAL_CHECK records;
+- the attestation check around registration;
+- `recover-root` (RS4), API and CLI.
+
+Realisation is not reachable from the API, CLI or controller. It runs only from a journal that already shows BUILDING and a FINAL_CHECK for the exact plan.
+
+### What was built
+
+| Component | Where | Behaviour |
+|---|---|---|
+| Row 9 | `nixexec/realize.go`, `policy.go` | Offered **only** through `StartRealization` under `BuildClient`: it takes the build slot (a second client is refused), checks guard 6 and validates the build ID, `.drv` and link. `run` refuses row 9 (`StartsBuilders`). Exact §5.5 arguments: realise `'<drv>!out'`, `--add-root <link>`, `substitute false`, `builders ''`, `--log-format internal-json` |
+| Start gate (§9.1) | `nixexec/realize.go`; `strata-controller build-gate` | The controller's own binary (`os.Executable`) in gate mode, fd 3 pipe, `STRATA_BUILD_ID`. The gate re-validates every argument (store `…/bin/nix-store`, `.drv`, clean link, marker), reads exactly one release byte, then `execve`s (same PID and start ticks). EOF or any other byte → exit 121, Nix never run. Identity = PID + start ticks (stat field 22) + boot ID, read while the child is unreaped. The boundary test allows exactly this `execve` (`gateExec`) and this launch (`startGate`) |
+| Realisation step | `internal/hostexec` (new) | **Preconditions (nothing written if any fails):**<br>• plan verified; journal not corrupt;<br>• registration matches the plan;<br>• state BUILDING, FINAL_CHECK = plan ID, no earlier GATE / CLIENT_EXIT / TERMINAL;<br>• every frontier path has `ROOT_CREATED` and passes V *now*;<br>• guard 6 client = the plan's; attested daemon = the plan's;<br>• D10 domain busy with exactly this build.<br>**Then, in order:** build-root `ROOT_INTENT` → gate started → `GATE {pid, startTicks, bootId, invocation}` durable → release → `GATE_RELEASED` → monitor to EOF (kill on violation, overflow, deadline or shutdown) → `CLIENT_EXIT` (Path A) → `MONITOR` events → post-exit attestation → window under `Exclusive` → output (printed root, readlink, T5 validity) → build root (`CompleteBuildRoot`) → `evidence/1.json` (fsync, rename, dir fsync) → `EVIDENCE` → `TERMINAL = Classify` → `STATE` → root release (FAILED: input + build; SUCCEEDED: input). If `GATE` can't be journaled, the gate is aborted |
+| Monitor | `hostexec/window.go` (`readStream`) + existing `hostbuild.StreamMonitor` | Build-client profile (types 0, 102, 103, 104, 105, 111), approved set = B, missing list = B. Lines ≤ 1 MiB; raw stream to `monitor.log` (bounded 256 MiB → `incomplete`, client killed); SHA-256 in the evidence. Shutdown → `interrupted`. A zero build-start count is never success by itself (N1) |
+| T1 | Path A: `CLIENT_EXIT`. Path B: `hostexec/pathb.go` | Path B evaluates B1–B5 independently: B1/B2 compare the recorded and current invocation; B3 reads the own unit's `cgroup.procs` (`{self}`); B4 recorded PID absent or start ticks differ; B5 is the §9.2 scan, step by step (complete `getdents`, own PID present and read, in-scope by any UID field, `environ` to EOF ≤ 4 MiB with a final NUL, zombies terminated, vanished PIDs confirmed by rescan, ≤ 3 passes, 10 s for the **whole** scan). A reboot establishes B3/B4 only, never B5 |
+| T2/T3 | `hostexec/window.go` | **Self-exit rule:** exit status (not a signal), not killed by Strata, monitor complete, no unbalanced start, no violation, daemon invocation unchanged. **Idle rule:** the nix-daemon cgroup subtree is exactly `{MainPID}` of the attestation; an unreadable cgroup, unknown `MainPID` or any other process → not established |
+| T4 | existing `hostbuild.ObserveT4` + `lockobs.Source` | The planned lock set is every output of every B derivation (`LockPath`) |
+| Window (§2.1) | `observeWindow` | 250 ms interval, 120 s bound (D9), stops at the first observation with T2, T3 and T4 all established; every observation recorded; a timeout is "not established". Injectable clock |
+| Build root | `hostroots/buildroot.go` | `IntendBuildRoot`: the link must be absent, then `ROOT_INTENT {kind: build}`. `CompleteBuildRoot`: absent → `ROOT_FAILED not-created`; Strata's link → N45 publication + V + automatic entry → `ROOT_CREATED`; another target → `ROOT_MISMATCH` (preserved); a durability or V failure → unresolved (no record). Never re-registers, never removes |
+| Recovery | `hostexec/recover.go` | Runs before `hostroots.Recover`:<br>• TERMINAL → unchanged;<br>• no GATE → nothing (hostroots: FAILED `interrupted-before-build`);<br>• committed EVIDENCE without TERMINAL → `TERMINAL = Classify(snapshot)`, the live result (its SHA-256 is checked; unreadable → RECOVERY, then as below);<br>• GATE without EVIDENCE → `PATH_B` (all of B1–B5, counts, invocations, boot IDs) → snapshot with `controllerRestartedBeforeEvidenceComplete` → UNCERTAIN `controller-restart`.<br>Never re-runs, never SUCCEEDED, never reopens admission. Idempotent |
+
+**Interpretations, for review:**
+
+| # | Point | Interpretation |
+|---|---|---|
+| N50 | B1/B2 need the controller invocation that started the client | `GATE` carries `invocation` beside `{pid, startTicks, bootId}` (additive) |
+| N51 | **Empty build set and T4 (design inconsistency, not changed)** | The accepted 5b-3 `ObserveT4` returns "not established" for an empty planned lock set. With B = ∅, SC4 can't hold, so §2's `SUCCEEDED already-present` is unreachable: every no-op realisation ends UNCERTAIN (row 6, "SC4: T4 not established") and blocks admission until a resolution. [D] VM: exactly this. **Smallest proposed correction:** with B = ∅, T4 is established vacuously ("no planned lock: empty build set"), while the empty-set refusal stays for a non-empty B whose lock set is unexpectedly empty. Alternatively, 5b-7 doesn't realise an empty B at all (§5.5 "nothing is realised beyond root verification"). Decision needed |
+| N52 | A client killed by someone else | Not a self-exit (signal); the classifier gives UNCERTAIN `unclassified` (row 12) when T1–T4 hold and the output is invalid without a Strata kill reason. [D] VM: exactly this. Unchanged |
+
+**§21 item 10 (build-root intent without `ROOT_CREATED` at startup) is not implemented. It needs a design decision.** The live path settles the build root itself (`CompleteBuildRoot`). After a crash between `CLIENT_EXIT` and `ROOT_CREATED`, the intent stays **unresolved and preserved**, exactly as RS5 requires today. Because the restart makes the build UNCERTAIN (`controller-restart`, row 2), D10 blocks anyway, and no root is assumed.
+
+**Proposal for review:** settle such an intent with the §11.5.1 sequence used for input roots:
+- link absent → `ROOT_FAILED`;
+- Strata's link to a valid path → re-register (K5) and verify → `ROOT_CREATED recovered`;
+- path invalid → remove own link, `ROOT_FAILED target-invalid`;
+- otherwise → `ROOT_MISMATCH` (preserved).
+
+It would never change `TERMINAL`. Adopting it changes accepted RS5, hence the stop.
+
+### Tests
+
+**Unit:**
+- `nixexec`:
+  - `TestStartGateProtocol`: the test binary is the gate process (real fd 3, identity, release, abort, kill, `Wait` without release, slot busy);
+  - `TestStartRealizationRefusals`;
+  - `TestGateMainValidation`: 9 malformed invocations plus a missing marker; no byte, or a wrong byte, means no exec;
+  - `TestParseStartTicks`; `TestPolicyTable` (row 9 refused by `run`).
+- `hostexec`:
+  - `TestRealizeSucceeds`: record order; release only after `GATE`; committed snapshot classifies identically;
+  - `TestRealizePreconditions`: 9 cases, nothing written and Nix not started;
+  - `TestGateNotDurableAborts`;
+  - `TestRealizeClassifications`: unapproved derivation → FAILED `policy-violation`; substitution type 108 → violation; truncated stream → `monitor-incomplete`; build failure → `build-failed`; daemon restarted → `daemon-restarted`; worker still running → `completion-not-observed`; T4 held → `termination-unproven`; empty build set → `already-present` (unit, with T4 established by the fake);
+  - `TestRealizeShutdown`, `TestRealizeDeadline`, `TestReadStreamBounds`, `TestWindow`, `TestSelfExitRule`;
+  - `TestB5Scan`: clean; found; copied marker; prefix only; zombie; partial `environ`; over the bound; bad `Uid` line; own PID missing; persistent vanish; unreadable `environ`; listing error; whole-scan bound;
+  - `TestB5VanishedConfirmed`, `TestEvaluatePathB` (incl. PID reuse, reboot with B5 clean and ambiguous);
+  - `TestRecover`: no GATE; GATE only with B5 clean and ambiguous; idempotence; committed evidence = live.
+- `hostroots`: `TestBuildRootLivePath`. All RC/RS/TL/N39/N44/N45 tests unchanged and passing.
+
+**Defect found by these tests and fixed:** the B5 scan checked its 10 s bound only at the start of a pass, so one slow pass that finished could return `clean`. The bound now covers the whole scan, as §9.2 step 7 requires.
+
+**Mutation checks (each caught):**
+- Nix released before the durable `GATE`;
+- `GATE` not durable but the gate not aborted;
+- a missing or mismatched marker accepted;
+- an unexpected derivation accepted;
+- an unexpected activity type (108) accepted;
+- a truncated stream treated as complete;
+- client exit treated as daemon termination (restart ignored);
+- workers or builders ignored by the idle rule;
+- missing marker evidence taken as T1 (B5 ignored);
+- an ambiguous B5 scan ignored;
+- the window timeout taken as termination;
+- admission reopened before `ROOTS_RELEASED`;
+- a root intent taken as protection (V skipped);
+- restart recovery treated as live evidence.
+
+Two survived the first run, and each exposed a weak test that I fixed: the fake recorded the last release, not the first; and the B5 mutant was masked by the rescan. A missing journal fsync is not detectable by unit tests. JD's process-kill and hard-VM-stop evidence (Increment 9) covers it.
+
+**VM (`nixos-host-exec`, the real daemon, `tools/execprobe` as `strata-controller.service`):** executed 2026-11-30 (`/tmp/strata-work/exec-vm6.log`, script 85.75 s), all subtests:
+
+| Scenario | Result |
+|---|---|
+| Success | `SUCCEEDED built` (row 5). Records after FINAL_CHECK: `ROOT_INTENT GATE GATE_RELEASED CLIENT_EXIT MONITOR ROOT_CREATED EVIDENCE TERMINAL STATE ROOTS_RELEASE_INTENT ROOTS_RELEASED`. T1 Path A; T2/T3 self-exit; T4 "no planned lock held"; monitor complete with 1 build start; 1 observation. The output is valid and **protected** by the build root (`nix-store --delete` refused); admission open |
+| Empty build set | UNCERTAIN `completion-not-observed`, "SC4: T4 not established" (**N51**); admission blocked |
+| Build failure | `FAILED build-failed` (row 10); admission open |
+| Killed before `GATE` (`gate-after-start`) | no `GATE`; recovery settles FAILED `interrupted-before-build`; output never built; admission open |
+| Killed after the durable `GATE`, before release (`gate-after-record`) | **nix-daemon logged no connection from the gated PID** (Nix never started); recovery: `PATH_B` B1–B5 established (B5 clean), UNCERTAIN `controller-restart` (row 2); admission blocked by this build; a second recovery writes nothing |
+| Controller killed mid-build (`systemctl kill -s KILL`, client connected) | Path B established; UNCERTAIN `controller-restart`; `PATH_B` journaled; admission blocked |
+| nix-daemon restarted mid-build | the old worker finished the build; UNCERTAIN `daemon-restarted` (row 4); admission blocked |
+| Client killed from outside mid-build | UNCERTAIN `unclassified` (row 12, N52); output not valid |
+| Frontier input deleted after rooting | refused by the preconditions (frontier V), no `GATE`; recovery: FAILED `interrupted-before-build` |
+| Frontier input deleted after the durable `GATE` (probe paused there), so Nix also wants to build it | the monitor's missing-list check found `{top, dep}` ≠ approved `{top}` at record 5, **before any unapproved build start**; client killed (`violation`); `FAILED policy-violation` (row 8) |
+
+**Limits:**
+- VM only, not hardware; `use-cgroups = false` only.
+- A builder that outlives its worker was not produced: the sandbox kills builders (S4).
+- Between UNCERTAIN scenarios the controller state is reset by the test harness, because resolution is 5b-7.
+- `ProtectProc=invisible` lets the controller's B5 scan see only its own processes (listed 1). B5 is supplementary by design: §9.2 scope.
+
+### Status
+
+5b-6 is implemented at unit and VM level, except for the §21 item 10 settlement (design decision) and the N51 inconsistency (decision). Neither weakens a gate: both fail closed (unresolved or UNCERTAIN). **5b-6 is not declared complete** until both are decided. *(Superseded by Increment 14: both decided, N50 verified.)*
+
+## Increment 14: 5b-6 review decisions (RS5, N51, N50)
+
+Authorised 2026-12-01 as a narrow corrective increment on the uncommitted 5b-6 work (base `bdf9373`). Nothing of 5b-7 was started; no API, CLI, sandbox, seccomp, D10, K5, K6, N19, N34–N36, N45–N49 or T1–T4 definition changed.
+
+### Decision A: RS5 kept (§21 item 10 settled by "no settlement")
+
+**Decision:** a build-root intent without a durable `ROOT_CREATED` stays **unresolved**. The §11.5.1-style settlement proposed in Increment 13 is **rejected**.
+
+**Code:** no change. `hostroots.Recover` already skips every non-input intent ("§21 item 10; not recovered"), and `Release` touches only created roots. `hostexec.Recover` never reads root state. Only the live path (`CompleteBuildRoot`, while the controller still holds the reaped client's result) records `ROOT_CREATED`, `ROOT_FAILED not-created` or `ROOT_MISMATCH` for a build root.
+
+**Startup rule, as tested:** whatever is at the link (absent, Strata's own link with its automatic entry, own link to an invalid output, foreign link, a regular file), recovery:
+- writes no record naming the link (no `ROOT_FAILED`, `ROOT_CREATED`, `RECOVERY`, `ROOT_MISMATCH`);
+- makes no registration call and changes neither the link nor its automatic entry;
+- reports it `unresolved`, never `created` or `recovered` (no GC-protection claim without `ROOT_CREATED` and the N45 evidence);
+- is idempotent.
+
+**State separation (K6):** root registration, build execution, outcome and admission stay separate.
+- An unresolved build intent does not by itself create execution uncertainty. With FAILED, admission is open.
+- With no evidence, the build is in progress (D10 `busy`).
+- With UNCERTAIN, admission is blocked.
+- The realisation classification is identical with and without the intent.
+
+**Tests:**
+- `hostroots.TestRS5BuildIntentPreserved`: 5 link states × 3 execution states, two recoveries each.
+- `hostexec.TestRecoverIgnoresRootIntent`.
+- The accepted RS5 subtest of `TestRS` is unchanged.
+- Mutation check: letting recovery settle build intents fails the test (30 assertions).
+
+### Decision B: an empty build set never reaches `BuildClient` (N51)
+
+**Decision:** T4 is unchanged; `ObserveT4` still returns "empty planned lock set", not established. 5b-7 detects B = ∅ before realisation and records the no-op through its own accepted path.
+
+**Guard added:** `hostexec.ErrEmptyBuildSet` (wraps `ErrPrecondition`). The check sits in `preconditions`, after `VerifyPlan` and the journal's planning evidence (state BUILDING, `FINAL_CHECK` = plan ID, not yet gated), so a malformed or tampered plan and a missing `FINAL_CHECK` are refused as themselves. It refuses a verified plan whose `BuildSet` or `Closure.BuildSet` is empty **before the build-root intent and before the gate process exists**:
+- nothing is written; no gate, no Nix, no stream;
+- no `monitor.log` or evidence, no root, no outcome;
+- the refusal is deterministic on repeat.
+
+**Refusal code:** it is an internal realisation precondition, **not** a §13.1 API refusal code. §13.1 codes are API-facing and pre-BUILDING, and realisation is not reachable from the API. `RefusalCode` returns `""`; callers test `errors.Is(err, ErrEmptyBuildSet)`. No new API or CLI contract.
+
+**5b-7 requirement (recorded, not implemented):** with B = ∅, 5b-7 must:
+- validate the plan and the target output's validity;
+- record the successful no-op (`already-present`) through its accepted path;
+- never create a build-root intent, a start gate or a realisation operation;
+- never call `Realize`.
+
+**Tests:**
+- `hostexec.TestRealizeEmptyBuildSet`: refusal, nothing written, no process action, no files, deterministic; a tampered empty plan and a missing `FINAL_CHECK` refused as such; a non-empty B succeeds.
+- `hostbuild.TestObserveT4EmptyPlanNotEstablished`: nil and empty, unchanged semantics.
+- The former unit case "empty build set → `already-present`" (it only passed because the fake T4 was established) was removed.
+
+### N50: controller InvocationID verified and hardened
+
+**Verification found two gaps, both fixed fail-closed:**
+1. The invocation came only from the process environment (`INVOCATION_ID`), with no check that it was the owning unit's or even well formed. An empty value would have been written to `GATE`.
+2. Path B treated a `GATE` with a missing PID (0) as "vanished" (B4), and accepted any non-empty, different string as B1/B2.
+
+**Now:**
+- **Source:** `Executor.Invocation` (`INVOCATION_ID`), checked against `Executor.UnitInvocation`. That is systemd's `InvocationID` of `strata-controller.service`, read by `nixattest.Host.UnitInvocationID` (`systemctl show -p InvocationID --value`, through the existing N19 `systemctl` launch site; `ParseInvocationID` accepts only 32 lowercase hex characters). It is never caller-supplied.
+- **Before `GATE`:** a missing, malformed or unreadable invocation, or one that differs from the unit's, is a precondition refusal. Nothing is written and Nix is not started.
+- **Journal:** `GATE {pid, startTicks, bootId, invocation}` in the build's own journal (bound to the build ID by the journal, durable before release).
+- **Recovery:** `EvaluatePathB` requires a well-formed `GATE` (pid > 0, startTicks > 0, bootId, a valid invocation) and a current boot ID; otherwise nothing of B1–B4 holds. B1/B2 hold only if the current invocation is valid, **equals the unit's InvocationID now**, and differs from the recorded one. `PATH_B` journals `unitInvocation` too.
+- **Role:** supplementary evidence that the starting controller invocation has ended. It never replaces PID, start ticks or boot ID (B4) or the marker scan (B5), and it never proves gate or client termination by itself. A reboot plus a valid invocation still needs B5.
+
+**Tests:**
+- `hostexec.TestRealizePreconditions`: 6 N50 cases (missing, malformed, upper case, another unit or invocation, unreadable, no source).
+- `TestEvaluatePathB`: the recorded invocation missing or malformed; the current one malformed or not the unit's; the unit's unreadable; pid, start ticks or boot ID missing; no `GATE`; invocation OK but the client alive; invocation OK but B5 found or ambiguous; PID evidence with an invocation mismatch; a reboot without a current invocation.
+- `TestValidInvocation`, `TestRecoverN50` (the executor wiring), `nixattest.TestParseInvocationID`.
+- VM: see below.
+
+**Mutation checks (each caught):**
+- the empty-set guard;
+- the invocation format check and the unit-equality check (`Realize`);
+- each `GATE` well-formedness field (pid, start ticks, invocation);
+- the current boot-ID check;
+- the unit-equality check in B1;
+- recovery wiring of the unit invocation;
+- the parser's hex check;
+- (RS5) build-intent settlement.
+
+### VM
+
+`nixos-host-exec` was **executed** 2026-12-01 (`/tmp/strata-work/f-exec.log`, script 69.44 s, exit 0). Every subtest passed. Changes against Increment 13:
+
+| Scenario | Result |
+|---|---|
+| Empty build set (top output already valid) | Refused by the probe's `realize`: `emptyBuildSet: true`, `precondition: true`, no API code. Records unchanged (last record `FINAL_CHECK`): no `ROOT_INTENT`, `GATE` or `TERMINAL`. No build-root link, no `monitor.log`, no evidence; the output is still valid. The harness's startup recovery then settles the BUILDING build by the accepted "no GATE" rule: FAILED `interrupted-before-build`, never SUCCEEDED; admission open |
+| Killed after the durable `GATE` (N50) | `GATE.invocation` is a well-formed ID of the killed invocation; pid and start ticks are present. `PATH_B`: `recordedInvocation` = `GATE.invocation`; the current `invocation` equals systemd's `unitInvocation` and differs from it; `b1`/`b2` true; UNCERTAIN `controller-restart` |
+| All other scenarios | Unchanged from Increment 13. Every realisation now also passes the N50 unit-invocation check in the real `strata-controller.service` sandbox (`systemctl show`) |
+
+**Full suites (2026-12-01):** `make vm-test` exit 0; it executed 13 VM tests, including `host-exec` again (151.34 s). `make nix-check` was rerun after a source-changed-during-evaluation abort caused by a documentation edit; that rerun exited 0 and executed 15 VM tests (the 13 plus `installer` and `install-ext4`). All are VM results, not hardware validation.
+
+### Status
+
+Decisions A and B are implemented as decided; N50 is verified and hardened. Gate matrix: addendum §18 (X6, S4, RS). 5b-6 is complete at unit and VM level for its scope. Remaining items belong to 5b-7 (RS4, the no-op path, resolution) or need hardware (power loss, P1, P5).
+
+
 ## Status (all increments)
 
 **Completed (evidence above):**
@@ -1058,4 +1261,5 @@ Authorised 2026-11-30 as a narrow corrective increment. Review decisions:
 | S1–S4, S7, S8, P1, P2 | build-path, root, lock, termination, restart and physical evidence | merge |
 | 5b-3 | unit level **accepted**; controller-sandbox `statx` and L1–L4 VM PASS; N34 accepted; N35 accepted (6.18.64 x86_64 only); N36 accepted at its demonstrated level (Increment 7); N37 deferred; L5 and ambiguous `mountinfo` fixture-only (VM PENDING); arm64 runtime PENDING; P1 PENDING; not integrated into build execution | — |
 | 5b-4 | **Implemented** (Increments 8–12): `nixexec` rows 1–8 with explicit operation policies, `BuildClient` mode (row 9 not offered), evaluation migrated with provenance (N48), source test G; journal; root lifecycle and recovery; planner, closure metadata and dry-run, N46 refusals (unit + VM, `nixos-host-plan`). N46, N48, N49 resolved; N47 fixed. Not connected to a build workflow (5b-6/5b-7) | — |
-| 5b-6, 5b-7, 5b-8 | not started (5b-6 needs 5b-1 to 5b-5; 5b-7 must use the N19 reader contract) | — |
+| 5b-6 | **Implemented (Increments 13–14):** start gate, row 9 under `BuildClient`, monitor, T1 (Path A, Path B with B5), T2/T3, window, evidence commit, startup recovery (unit + VM `nixos-host-exec`). Decided in Increment 14: RS5 kept (build-root intents without `ROOT_CREATED` stay unresolved), empty build sets refused before the gate (N51, T4 unchanged), N50 verified and hardened | 5b-7 (no-op path, RS4, resolution); hardware (power loss) |
+| 5b-7, 5b-8 | not started | — |

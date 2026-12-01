@@ -1247,3 +1247,188 @@ func TestN45ReleaseSyncs(t *testing.T) {
 		}
 	})
 }
+
+// TestBuildRootLivePath (5b-6): the build-root intent is journaled before
+// the client; afterwards the link the client created is published durably
+// and verified (ROOT_CREATED), an absent link is ROOT_FAILED not-created,
+// and a link to another path is ROOT_MISMATCH, unresolved and preserved.
+// Nothing is ever re-registered or removed here.
+func TestBuildRootLivePath(t *testing.T) {
+	ctx := t.Context()
+	// Created by the client (as nix-store --add-root does: link + entry).
+	e := newEnv(t)
+	j := e.build()
+	link, err := e.m.IntendBuildRoot(j, pA)
+	if err != nil || link != e.m.BuildLink(filepath.Base(j.Dir())) {
+		t.Fatalf("intent: %s %v", link, err)
+	}
+	if _, err := e.nix.RegisterRoot(ctx, link, pA); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.m.CompleteBuildRoot(ctx, j, pA); !ok || err != nil {
+		t.Fatalf("created: %v %v", ok, err)
+	}
+	if got := types(j); !strings.HasSuffix(got, "ROOT_INTENT ROOT_CREATED") || !e.nix.alive(ctx, pA) {
+		t.Errorf("records %s", got)
+	}
+	// Idempotent.
+	if ok, err := e.m.CompleteBuildRoot(ctx, j, pA); !ok || err != nil || strings.Count(types(j), "ROOT_CREATED") != 1 {
+		t.Errorf("second completion: %v %v %s", ok, err, types(j))
+	}
+	// The link already exists: no intent.
+	j2 := e.build()
+	l2 := e.m.BuildLink(filepath.Base(j2.Dir()))
+	if err := os.Symlink(pB, l2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.IntendBuildRoot(j2, pA); !errors.Is(err, ErrRefused) || strings.Contains(types(j2), "ROOT_INTENT") {
+		t.Errorf("existing link: %v %s", err, types(j2))
+	}
+
+	// Not created (build failed or killed).
+	e = newEnv(t)
+	j = e.build()
+	if _, err := e.m.IntendBuildRoot(j, pA); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.m.CompleteBuildRoot(ctx, j, pA); ok || err != nil || !strings.HasSuffix(types(j), "ROOT_INTENT ROOT_FAILED") {
+		t.Errorf("absent: %v %v %s", ok, err, types(j))
+	}
+
+	// A link to another path: mismatch, preserved, unresolved.
+	e = newEnv(t)
+	j = e.build()
+	link, _ = e.m.IntendBuildRoot(j, pA)
+	_ = os.MkdirAll(filepath.Dir(link), 0o700)
+	if err := os.Symlink(pB, link); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.m.CompleteBuildRoot(ctx, j, pA); ok || err != nil || !strings.HasSuffix(types(j), "ROOT_INTENT ROOT_MISMATCH") {
+		t.Errorf("mismatch: %v %v %s", ok, err, types(j))
+	}
+	if got, _ := os.Readlink(link); got != pB {
+		t.Errorf("foreign link changed: %s", got)
+	}
+
+	// A link without its automatic entry is not a root: unresolved.
+	e = newEnv(t)
+	j = e.build()
+	link, _ = e.m.IntendBuildRoot(j, pA)
+	_ = os.MkdirAll(filepath.Dir(link), 0o700)
+	if err := os.Symlink(pA, link); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.m.CompleteBuildRoot(ctx, j, pA); ok || err != nil || strings.Contains(types(j), "ROOT_CREATED") {
+		t.Errorf("link without entry: %v %v %s", ok, err, types(j))
+	}
+}
+
+// TestRS5BuildIntentPreserved: a build-root intent left without
+// ROOT_CREATED by a crash (the live CompleteBuildRoot never ran) stays
+// unresolved at startup, whatever is at the link: no re-registration, no
+// removal, no ROOT_FAILED/ROOT_CREATED/RECOVERY/ROOT_MISMATCH for it, no
+// GC protection claimed; repeated recovery changes nothing. Execution and
+// admission follow the build's own classification (RS5, §11.5.2).
+func TestRS5BuildIntentPreserved(t *testing.T) {
+	ctx := t.Context()
+	type fs struct {
+		name  string
+		setup func(e *env, blink string)
+	}
+	entries := []fs{
+		{"link absent", func(*env, string) {}},
+		{"Strata's own link to a valid output, with its automatic entry", func(e *env, blink string) {
+			if _, err := e.nix.RegisterRoot(context.Background(), blink, pA); err != nil {
+				e.t.Fatal(err)
+			}
+		}},
+		{"Strata's own link to an invalid output", func(e *env, blink string) {
+			_ = os.MkdirAll(filepath.Dir(blink), 0o700)
+			_ = os.Symlink(pA, blink)
+			e.nix.valid[pA] = false
+		}},
+		{"foreign link (another path)", func(_ *env, blink string) {
+			_ = os.MkdirAll(filepath.Dir(blink), 0o700)
+			_ = os.Symlink(pB, blink)
+		}},
+		{"ambiguous entry (a regular file)", func(_ *env, blink string) {
+			_ = os.MkdirAll(filepath.Dir(blink), 0o700)
+			_ = os.WriteFile(blink, []byte("x"), 0o600)
+		}},
+	}
+	executions := []struct {
+		name      string
+		recs      []string // after ROOT_INTENT {build}
+		terminal  string   // "" = none
+		wantState string
+		wantAdmit string
+	}{
+		{"client exited, no evidence (realization uncertain)", []string{"CLIENT_EXIT"}, "", hostbuild.StateBuilding, hostbuild.AdmissionBusy},
+		{"UNCERTAIN controller-restart", []string{"CLIENT_EXIT"}, hostbuild.StateUncertain, hostbuild.StateUncertain, hostbuild.AdmissionBlocked},
+		{"FAILED (the build root is released only if created)", []string{"CLIENT_EXIT"}, hostbuild.StateFailed, hostbuild.StateFailed, hostbuild.AdmissionOpen},
+	}
+	snapshot := func(p string) string {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return "absent"
+		}
+		tgt, _ := os.Readlink(p)
+		return fmt.Sprintf("%v %s %d", fi.Mode(), tgt, inode(t, p))
+	}
+	for _, x := range executions {
+		for _, f := range entries {
+			name := x.name + " / " + f.name
+			e := newEnv(t)
+			j := e.build()
+			if err := e.m.RegisterInput(ctx, j, pB); err != nil {
+				t.Fatal(err)
+			}
+			e.append(j, "STATE", map[string]any{"from": "PLANNING", "to": "BUILDING"})
+			blink := e.m.BuildLink(filepath.Base(j.Dir()))
+			e.append(j, "ROOT_INTENT", map[string]any{"kind": KindBuild, "link": blink, "path": pA})
+			e.append(j, "GATE", map[string]any{"pid": int64(1)})
+			for _, r := range x.recs {
+				e.append(j, r, map[string]any{"status": int64(0)})
+			}
+			if x.terminal != "" {
+				e.append(j, "TERMINAL", map[string]any{"state": x.terminal, "outcome": "x"})
+				e.append(j, "STATE", map[string]any{"from": hostbuild.StateBuilding, "to": x.terminal})
+			}
+			f.setup(e, blink)
+			calls, before, entry := e.nix.calls, snapshot(blink), snapshot(filepath.Join(e.nix.auto, AutoEntryName(blink)))
+			n := len(j.Records())
+			var rep Report
+			for i := range 2 {
+				j, rep = e.recover(ctx, j)
+				for _, r := range j.Records()[n:] {
+					if r.Str("link") == blink || (r.Type == "TERMINAL" && x.terminal == "") {
+						t.Errorf("%s: recovery %d wrote %s %v", name, i, r.Type, r.Payload)
+					}
+				}
+				if e.nix.calls != calls {
+					t.Errorf("%s: recovery %d registered a root", name, i)
+				}
+				if got := snapshot(blink); got != before {
+					t.Errorf("%s: recovery %d changed the link: %s → %s", name, i, before, got)
+				}
+				if got := snapshot(filepath.Join(e.nix.auto, AutoEntryName(blink))); got != entry {
+					t.Errorf("%s: recovery %d changed the automatic entry: %s → %s", name, i, entry, got)
+				}
+				r := rootState(rep, blink)
+				if r.State != "unresolved" || r.Recovered || r.Kind != KindBuild {
+					t.Errorf("%s: recovery %d reported %+v (never created, never GC protection)", name, i, r)
+				}
+				if rep.State != x.wantState || rep.Terminal != (x.terminal != "") {
+					t.Errorf("%s: recovery %d execution %s terminal %v", name, i, rep.State, rep.Terminal)
+				}
+				if a := e.admission(j); a.State != x.wantAdmit {
+					t.Errorf("%s: recovery %d admission %+v, want %s", name, i, a, x.wantAdmit)
+				}
+				n = len(j.Records())
+			}
+			if st, err := e.m.Status(j); err != nil || rootState(st, blink).State != "unresolved" {
+				t.Errorf("%s: status %+v %v", name, rootState(st, blink), err)
+			}
+		}
+	}
+}

@@ -1020,6 +1020,23 @@ which `execve`s `nix-store`. [D] PID and start time are unchanged across
 `not-started`, §12.4); a `GATE` record without `CLIENT_EXIT` means Nix may
 have started (`uncertain`).
 
+*Implemented (5b-6, implementation notes Increment 13):* the gate process
+is `strata-controller build-gate` (it re-validates every argument and
+needs exactly one release byte on fd 3), and `GATE` also records the
+controller `invocation` that started it (N50, for Path B's B1/B2).
+
+*N50 (accepted 2026-12-01; implementation notes Increment 14):* the
+invocation is the controller's `INVOCATION_ID`, accepted only if it is a
+well-formed systemd ID (32 lowercase hex) **and** equals the
+`InvocationID` systemd reports for `strata-controller.service` at that
+moment; otherwise realisation is refused before `GATE` (nothing written,
+Nix not started). At recovery, B1/B2 hold only if the current invocation
+passes the same check and differs from the recorded one. A `GATE` with a
+missing or malformed pid, start ticks, boot ID or invocation establishes
+none of B1–B4. The invocation is supplementary: it never replaces PID,
+start ticks and boot ID (B4) or the marker scan (B5), and never proves
+gate or client termination by itself.
+
 **Path A:** `cmd.Wait` returned for this client, with PID, start ticks, boot
 ID and exit status or signal journaled (`CLIENT_EXIT`).
 
@@ -1580,7 +1597,8 @@ never roots a collected or invalid output.
 **Scope.** Input roots (`kind: input`, §5.3). These intents exist only
 before the build's `BUILDING` record (§5.4 step 3); a build-root intent
 (`kind: build`, §5.5) belongs to the realisation step and is settled with it
-(§12.4; open item §21 item 10).
+(§12.4; §21 item 10, decided: such an intent is never settled by
+startup recovery, §11.5.2 rule 7).
 
 **Sequence** (before the API is served, for each such intent, in journal
 order; every Nix operation through `nixexec` with `nixGate` shared):
@@ -1700,7 +1718,9 @@ Rules:
    and never resolves a build; the evidence snapshot and classification
    are unchanged by it.
 7. **Build-root intents (`kind: build`) are not recovered** by §11.5.1
-   (open item §21 item 10). Until specified, such an intent without
+   (§21 item 10, decided 2026-12-01: this rule is final; no automatic
+   re-registration, link removal, `ROOT_FAILED` or `ROOT_CREATED`). Such
+   an intent without
    `ROOT_CREATED` is reported as `root registration unresolved`; it is never
    treated as recovered or as a verified root (the evidence's root
    verification is not set by startup), `recover-root` refuses it, and the
@@ -2211,7 +2231,8 @@ row or column and is PENDING unless stated. Evidence locations: *VR* =
 | JD | journal durability (§12.2 ordering) | unit + VM | durability states; process kills at each append boundary; hard VM stop | §12.2–12.3 | unit, process-kill and hard-VM-stop PASS; **physical power loss PENDING** | implementation notes, Increment 9 | merge (S8) |
 | N45 | durable root publication and release (§11.4) | unit + VM | fsync ordering and failure tests; process kills and hard VM stops at every new boundary; GC liveness | §11.4 N45 | **implementation-verified at unit and VM level** (hard VM stop, not physical power loss); physical power loss PENDING | implementation notes, Increment 10 | merge (S8, P-hardware) |
 | S3 | output-lock association and idle census | VM; hv-02 (P1) | matcher, observation, D13 tests, L1–L5 | §8 | spike PASS (VR §4, §15 K1, K2); implementation PENDING | VR §4, §15 | merge |
-| S4 | cancellation and daemon-worker termination | VM | T1–T3 collectors, window, refusal unless `use-cgroups = false` | §8, §2.1 | spike PASS (VR §5); implementation PENDING | VR §5 | merge |
+| S4 | cancellation and daemon-worker termination | VM | T1–T3 collectors, window, refusal unless `use-cgroups = false` | §8, §2.1 | spike PASS (VR §5); implementation **PASS** unit + VM (`nixos-host-exec`: self-exit, idle, daemon restart, controller kill, external client kill) | VR §5; implementation notes, Increments 13–14 | merge |
+| X6 | 5b-6 realisation (start gate, monitor, T1 Path A/B, window, evidence, recovery) | unit + VM | gate crash points, Nix-not-started proof, monitor violations, Path B, classifications, RS5 preservation, empty-set refusal, N50, mutations | §2, §5.5, §6, §8, §9, §11.5.2, §12 | **PASS** unit + VM (Increments 13–14). §21 item 10 decided (RS5 kept), N51 decided (empty B refused before the gate; T4 unchanged), N50 accepted and hardened. The no-op path itself is 5b-7 | implementation notes, Increments 13–14 | merge |
 | S5 | daemon-effective configuration attestation | VM | 13-case matrix and §10 tests with the Go producer, `Type=exec` drop-in | §10 | spike PASS (VR §6, §15 K3, K4); implementation PENDING | VR §6, §15 | merge |
 | S6 | derivation JSON and multi-output | unit + VM | decoder, dry-run (incl. empty set), monitor tests | §4–§6 | spike PASS (VR §7); decoder, planner and dry-run (incl. empty set, multi-output) **PASS** unit + VM (`nixos-host-plan`); build-client monitor tests PENDING (5b-6) | VR §7; implementation notes, Increments 3, 11 | merge |
 | S7 | timing and resources | VM + hv-02 (P3) | build duration, memory peak, store growth, root count, window and resolve durations | recorded; within D9 bounds | PENDING | — | merge (measurement) |
@@ -2308,14 +2329,31 @@ of every stage is a separate decision.
    given that §12.3 forbids appending after a non-torn invalid record. Until
    specified, such a build can't be resolved and keeps admission blocked
    (fail-closed, §9.4 condition 3).
-10. Settlement of a build-root intent (`kind: build`) whose realisation
-    completed (`CLIENT_EXIT`) but whose `ROOT_CREATED` is missing; the
-    §11.5.1 sequence is defined for input roots only. To be specified with
-    5b-6/5b-7; until then such a state is unresolved and preserved.
+10. *(Closed 2026-12-01: a build-root intent without a durable
+    `ROOT_CREATED` stays unresolved and preserved at startup, §11.5.2
+    rule 7 and RS5 unchanged. The proposed §11.5.1-style settlement was
+    rejected. Only the live path records its result.)*
 11. *(Closed: N36 specified in §8.5.2, implemented and accepted at its
     demonstrated level; N37 deferred.)*
+12. *(Closed 2026-12-01, N51: an empty build set never reaches the
+    `BuildClient` operation. Realisation refuses it before the build-root
+    intent and the gate. 5b-7 detects B = ∅ before realisation and records
+    the no-op (`already-present`) through its own path without a gate.
+    T4's empty-planned-lock-set rule, §8, is unchanged.)*
 
 ## 22. Scope of this revision
+
+**5b-6 review decisions (2026-12-01):** §9.1 N50 note; §11.5
+scope and §11.5.2 rule 7 (§21 item 10 decided: RS5 kept); §21 items 10
+and 12 closed (12: N51, empty build set refused before realisation; the
+no-op is 5b-7's); §18 S4 and X6 rows. RS1–RS5, T1–T4, D10, K5, K6 and §13.1
+unchanged.
+
+**Stage 5b-6 (2026-11-30; implementation, not a design revision):** §9.1
+implementation note (gate subcommand, N50 `invocation` in `GATE`); §18 S4
+and new X6 rows. Not changed: §21 item 10 (still open; proposal in the
+implementation notes, Increment 13) and the T4 empty-lock-set rule (N51,
+reported for decision).
 
 **N46 and N48 (2026-11-30):** §13.1 refusal table and explanation;
 §18 N46 and N48 rows. These resolve the review items: N46's code and

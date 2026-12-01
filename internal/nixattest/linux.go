@@ -87,6 +87,34 @@ func (h Host) UnitProperties() (UnitProps, error) {
 	return ParseUnitProperties(string(out))
 }
 
+// UnitInvocationID returns the InvocationID systemd reports for unit now
+// (N50: the controller verifies that its INVOCATION_ID is its own unit's
+// before recording it in GATE and at recovery). It accepts only a
+// well-formed 128-bit ID.
+func (h Host) UnitInvocationID(unit string) (string, error) {
+	out, err := run(h.Systemctl, []string{"show", unit, "-p", "InvocationID", "--value"}, nil, 4096)
+	if err != nil {
+		return "", err
+	}
+	return ParseInvocationID(string(out))
+}
+
+// ParseInvocationID parses `systemctl show -p InvocationID --value`.
+func ParseInvocationID(out string) (string, error) {
+	id := strings.TrimSuffix(out, "\n")
+	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("malformed InvocationID %q", truncateID(id))
+	}
+	return id, nil
+}
+
+func truncateID(s string) string {
+	if len(s) > 64 {
+		return s[:64]
+	}
+	return s
+}
+
 // ParseUnitProperties parses `systemctl show` output for UnitProperties.
 func ParseUnitProperties(out string) (UnitProps, error) {
 	kv := map[string]string{}

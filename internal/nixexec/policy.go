@@ -33,7 +33,7 @@ type Policy struct {
 	// Row is the §2.2 row.
 	Row int
 	// Offered: this package provides the operation. Row 9 (realization)
-	// is listed so that its policy is explicit, and is not offered.
+	// is offered only through the start gate (StartRealization).
 	Offered bool
 	// Gate is the nixGate mode the operation runs under. For the
 	// evaluation rows the controller holds it for the whole request to the
@@ -125,11 +125,12 @@ func Policies() map[Op]Policy {
 			Unexpected: "non-zero exit or trusted → refused-configuration",
 		},
 		OpRealize: {
-			Row: 9, Offered: false, Gate: BuildClient, VersionGuard: true, Attestation: attestBuild,
+			Row: 9, Offered: true, Gate: BuildClient, VersionGuard: true, Attestation: attestBuild,
 			InspectsDerivations: true, StartsBuilders: true,
 			Monitor: "internal-json build-client stream (§6): types 0, 102, 103, 104, 105, 111; " +
-				"build starts only of the approved set",
-			Unexpected: "a violation kills the client and is evidence (UNCERTAIN or FAILED); not offered before 5b-6",
+				"build starts only of the approved set; the missing list equal to B",
+			Unexpected: "a violation kills the client and is evidence (UNCERTAIN or FAILED by Classify); " +
+				"only through StartRealization (the start gate), never through run",
 		},
 	}
 }

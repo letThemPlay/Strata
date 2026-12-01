@@ -34,7 +34,17 @@ let
     knownHostsFile = "${knownHosts}";
     sshKey = "gitops-ssh-key";
   }
-  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; };
+  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; }
+  # Host builds (PR 5b stage 5b-7) need the attested nix-daemon: the client
+  # the controller runs and verifies, and what the attestation reader
+  # checks. The host-build API itself is enabled only in stage 5b-8.
+  // lib.optionalAttrs g.nixAttestation.enable {
+    hostBuild = {
+      nixClient = "${config.nix.package.out}/bin/nix";
+      nixPackage = "${config.nix.package.out}";
+      systemctl = "${config.systemd.package}/bin/systemctl";
+    };
+  };
   controllerConfig = pkgs.writeText "strata-controller.json" (builtins.toJSON g.settings);
 in
 {

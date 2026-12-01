@@ -51,6 +51,14 @@ type replayed struct {
 
 	pendingRelease []string // ROOTS_RELEASE_INTENT without a later ROOTS_RELEASED
 	lastCleanup    *buildjournal.Record
+
+	// noop is the committed NOOP record of a no-op build (5b-7, N51), nil
+	// if none; finalCheck is true once FINAL_CHECK is journaled.
+	noop       *buildjournal.Record
+	finalCheck bool
+	// recoverRoot is a recover-root intent (RECOVERY decision recover-root)
+	// without ROOT_RECOVERED or ROOT_RECOVERY_REFUSED (§11.6, §12.4).
+	recoverRoot *buildjournal.Record
 }
 
 func (m *Manager) replay(j *buildjournal.Journal) *replayed {
@@ -72,6 +80,18 @@ func (m *Manager) replay(j *buildjournal.Journal) *replayed {
 			}
 		case "GATE":
 			r.gate = true
+		case "FINAL_CHECK":
+			r.finalCheck = true
+		case "NOOP":
+			rc := rec
+			r.noop = &rc
+		case "ROOT_RECOVERED":
+			// The build root was recreated and verified (§11.6): later
+			// observations start afresh.
+			get(rec.Str("link")).Observation = ""
+			r.recoverRoot = nil
+		case "ROOT_RECOVERY_REFUSED":
+			r.recoverRoot = nil
 		case "CLIENT_EXIT":
 			r.clientExit = true
 		case "TERMINAL":
@@ -96,6 +116,11 @@ func (m *Manager) replay(j *buildjournal.Journal) *replayed {
 		case "TMP_CLEANUP":
 			rc := rec
 			r.lastCleanup = &rc
+		case "RECOVERY":
+			if rec.Str("decision") == DecisionRecoverRoot {
+				rc := rec
+				r.recoverRoot = &rc
+			}
 		case "ROOTS_RELEASE_INTENT":
 			r.pendingRelease = rec.Strs("links")
 		case "ROOTS_RELEASED":
@@ -232,7 +257,13 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 		if !s.Intent || s.settled() {
 			continue
 		}
-		if s.Kind != KindInput {
+		switch {
+		case s.Kind == KindOutput && (r.gate || r.hasKind(KindBuild)):
+			// A no-op output root never coexists with realization: such a
+			// journal is not a no-op build's; fail closed (§11.8).
+			notes = append(notes, fmt.Sprintf("%s: output-root intent in a journal with realization records; unresolved, preserved", l))
+			continue
+		case s.Kind != KindInput && s.Kind != KindOutput:
 			notes = append(notes, fmt.Sprintf("%s: %s intent unresolved (§21 item 10); not recovered", l, s.Kind))
 			continue
 		}
@@ -267,6 +298,9 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 		case "uncertain":
 			notes = append(notes, "realization uncertain (GATE without CLIENT_EXIT): Path B classification required (stage 5b-6); left unchanged")
 		}
+		if r.noop != nil && r.realizationStep() == "not-started" {
+			notes = append(notes, "no-op committed (NOOP) without TERMINAL and not completed by the controller: FAILED interrupted-before-build; nothing was built")
+		}
 	}
 
 	// 4. Release after the terminal state: input roots of SUCCEEDED and
@@ -277,7 +311,7 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 		var kinds []string
 		switch {
 		case r.terminalState == hostbuild.StateFailed:
-			kinds = []string{KindInput, KindBuild}
+			kinds = []string{KindInput, KindBuild, KindOutput}
 		case r.terminalState == hostbuild.StateSucceeded:
 			kinds = []string{KindInput}
 		case r.terminalState == hostbuild.StateUncertain && r.resolution && !r.resolvedRel:
@@ -291,6 +325,16 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 			if _, err := m.Release(j, kinds...); err != nil {
 				return Report{}, err
 			}
+		}
+	}
+
+	// 4b. An interrupted recover-root (§11.6, §12.4): V holds → completed;
+	// otherwise not-started (the operator may retry). Nothing is created.
+	if r = m.replay(j); r.recoverRoot != nil {
+		if note, err := m.settleRecoverRoot(ctx, j, r.recoverRoot); err != nil {
+			return Report{}, err
+		} else if note != "" {
+			notes = append(notes, note)
 		}
 	}
 
@@ -373,11 +417,11 @@ func (m *Manager) settleIntent(ctx context.Context, j *buildjournal.Journal, id 
 		return fmt.Sprintf("%s: registration unresolved (%s)", s.Link, why), err
 	}
 	// Step 1: validate the intent against this build.
-	if !nixexecValid(s.Path) || s.Link != m.InputLink(id, s.Path) {
+	if !nixexecValid(s.Path) || s.Link != m.intendedLink(j, id, s) {
 		return unresolved("intent does not name this build's link for a valid store path")
 	}
 	// Step 2: inspect without following links.
-	d, ok, err := m.openInputDirMaybe(id)
+	d, ok, err := m.openLinkDirMaybe(s.Link)
 	if err != nil {
 		return unresolved(err.Error())
 	}
@@ -393,6 +437,11 @@ func (m *Manager) settleIntent(ctx context.Context, j *buildjournal.Journal, id 
 	if !e.Exists {
 		if _, err := m.CleanupTemporary(j); err != nil {
 			return "", err
+		}
+		if s.Kind == KindOutput {
+			if err := m.cleanupOutputTemporary(j, id, s); err != nil {
+				return "", err
+			}
 		}
 		reason := ReasonInterruptedNotCreated
 		if s.Observation == "ROOT_TARGET_INVALID" {
@@ -434,10 +483,21 @@ func (m *Manager) settleIntent(ctx context.Context, j *buildjournal.Journal, id 
 	if err := appendRec(j, "RECOVERY", "recovery", map[string]any{"link": s.Link, "decision": "re-register", "observed": describe(e)}); err != nil {
 		return "", err
 	}
+	before, aerr := m.attest()
+	if aerr != nil {
+		return unresolved("attestation before re-registration: " + aerr.Error())
+	}
 	reason, keep := m.registerAndVerify(ctx, s.Link, s.Path)
 	faultpoint.Hit("recover-after-register")
 	if reason != "" && keep {
 		return unresolved(reason) // N45: re-verified at the next recovery
+	}
+	if reason == "" {
+		// N53: the re-registration was answered by the attested daemon
+		// instance; otherwise no ROOT_CREATED from the earlier evidence.
+		if after, err := m.attest(); err != nil || after != before {
+			return unresolved(fmt.Sprintf("attestation changed during re-registration (%s → %s, %v)", before, after, err))
+		}
 	}
 	if reason != "" {
 		// Step 9.
@@ -489,16 +549,20 @@ func (m *Manager) checkCreated(ctx context.Context, j *buildjournal.Journal, s *
 		return "", nil
 	}
 	// Link correct, P valid, not a verified root: the automatic entry is
-	// missing. Re-register the same link (protective only).
-	if s.Kind != KindInput {
-		return s.Link + ": not verified; build-root re-registration is not part of this slice", nil
-	}
-	id := filepath.Base(filepath.Dir(s.Link))
-	if err := m.precheck(id, s.Link, s.Path); err != nil {
+	// missing. Re-register the same link (protective only; §11.5 row 2
+	// applies to every root with a durable ROOT_CREATED, whatever its kind).
+	if err := m.precheckLink(s.Link, s.Path); err != nil {
 		return fmt.Sprintf("%s: not re-registered: %v", s.Link, err), nil
+	}
+	before, aerr := m.attest()
+	if aerr != nil {
+		return fmt.Sprintf("%s: not re-registered: attestation: %v", s.Link, aerr), nil
 	}
 	if reason, _ := m.registerAndVerify(ctx, s.Link, s.Path); reason != "" {
 		return fmt.Sprintf("%s: re-registration failed: %s", s.Link, reason), nil
+	}
+	if after, err := m.attest(); err != nil || after != before {
+		return fmt.Sprintf("%s: re-registered, but the attestation changed meanwhile (%s → %s, %v); not recorded", s.Link, before, after, err), nil
 	}
 	err = appendRec(j, "ROOT_REREGISTERED", "recovery", map[string]any{"link": s.Link, "path": s.Path})
 	return "", err

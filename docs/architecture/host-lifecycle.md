@@ -819,7 +819,7 @@ authoritative for host deployments.
 | `/api/v1/nodes/{node}/system` | GET: current and booted systems, revision, reboot pending, boot recovery status | Agent |
 | `/api/v1/nodes/{node}/system/generations[/{n}]` | GET | Agent, with records |
 | `/api/v1/nodes/{node}/system/health` | GET | Agent |
-| `/api/v1/nodes/{node}/builds[/{id}]` | GET, POST | Controller |
+| `/api/v1/nodes/{node}/builds[/{id}]` | GET, POST (host builds, [addendum §13](host-build-design-addendum.md#13-api-and-cli-i6): implemented in stage 5b-7 with `…/resolve` and `…/recover-root`; served only by test builds until stage 5b-8) | Controller |
 | `/api/v1/nodes/{node}/plan` | GET: the controller's view and the executor's plan digest | Controller, executor |
 | `/api/v1/deployments[/{id}]` | GET, POST (`kind: workload | host`) | Controller |
 | `/api/v1/deployments/{id}/approvals` | POST | **Executor** (approval socket in M4; signed, through the API, in M6) |

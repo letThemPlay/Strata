@@ -9,6 +9,7 @@ package faultpoint
 
 import (
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
 )
@@ -22,9 +23,7 @@ const Enabled = true
 // "pause" it stops and resumes after SIGCONT.
 func Hit(name string) {
 	if os.Getenv("STRATA_FAULTPOINT") == name && os.Getenv("STRATA_FAULTPOINT_ACTION") == "pause" {
-		// pause: stop here, and continue normally after SIGCONT (a test
-		// changes the system at exactly this point).
-		_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+		pause()
 		return
 	}
 	if os.Getenv("STRATA_FAULTPOINT") == name {
@@ -35,6 +34,24 @@ func Hit(name string) {
 		_ = syscall.Kill(os.Getpid(), sig)
 		select {}
 	}
+}
+
+// pause stops the process here and returns only after SIGCONT: a test
+// changes the system at exactly this point.
+//
+// kill(getpid(), SIGSTOP) alone is not enough. The signal is
+// process-directed: the kernel may deliver it to another thread (typically
+// the thread-group leader), which then starts the group stop. Until that
+// reaches the calling thread, the caller keeps running, so code after the
+// fault point (for example the start gate's release) could run before the
+// process is stopped. Waiting for SIGCONT makes the pause exact for the
+// calling goroutine.
+func pause() {
+	cont := make(chan os.Signal, 1)
+	signal.Notify(cont, syscall.SIGCONT)
+	defer signal.Stop(cont)
+	_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+	<-cont
 }
 
 // Is reports whether name is the configured fault point (for faults that

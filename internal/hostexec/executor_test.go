@@ -162,15 +162,16 @@ func (p *fakeProc) Wait() (nixexec.Exit, error) {
 }
 
 type fakeNix struct {
-	proc    *fakeProc
-	valid   bool
-	started int
-	client  string
+	proc     *fakeProc
+	valid    bool
+	validErr error
+	started  int
+	client   string
 }
 
 func (n *fakeNix) Client(context.Context) (string, string, error) { return n.client, "2.35.6", nil }
 func (n *fakeNix) CheckValidity(context.Context, string) (bool, error) {
-	return n.valid, nil
+	return n.valid, n.validErr
 }
 
 func (n *fakeNix) Start(_ context.Context, req nixexec.RealizeRequest) (Process, error) {

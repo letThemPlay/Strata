@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/letthemplay/Strata/internal/buildctl"
+
 	"github.com/letthemplay/Strata/internal/ir"
 	"github.com/letthemplay/Strata/internal/planner"
 	"github.com/letthemplay/Strata/internal/reconciler"
@@ -144,6 +146,8 @@ type Controller struct {
 	// running and booted systems (host evaluation, host.go).
 	SystemEval SystemEvaluator
 	Observer   SystemObserver
+	// Builds runs host builds (nil: host builds are not configured).
+	Builds *buildctl.Manager
 	// Version is the controller's Strata version, recorded in deployments.
 	Version string
 	Log     *slog.Logger
@@ -153,6 +157,10 @@ type Controller struct {
 	// syncMu serializes synchronizations, deployments and operator
 	// actions.
 	syncMu sync.Mutex
+	// targetMu covers the target's changes (fetch and head, pin, unpin)
+	// and the host build final check (target.go; order syncMu → targetMu
+	// → hostMu → c.mu).
+	targetMu sync.Mutex
 
 	mu          sync.Mutex
 	base        context.Context // deployments run in it (canceled on shutdown)
@@ -174,6 +182,12 @@ type Controller struct {
 	hostLatest  *HostEvaluation
 	hostResults []*HostEvaluation // successful evaluations, oldest first
 	hostEvals   sync.WaitGroup
+
+	// targetBlocked, if set, is why host builds can't be bound to a target
+	// (D4, inconsistent state); targetSynced is true once the target was
+	// synchronized in this process (c.mu).
+	targetBlocked string
+	targetSynced  bool
 }
 
 func (c *Controller) now() time.Time {
@@ -201,6 +215,10 @@ func (c *Controller) Init(ctx context.Context) error {
 	if c.Store == nil {
 		return nil
 	}
+	existed, err := c.Store.StateExists()
+	if err != nil {
+		return err
+	}
 	st, err := c.Store.LoadState()
 	if err != nil {
 		return err
@@ -209,7 +227,10 @@ func (c *Controller) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.state, c.records = st, records
+	c.state, c.records = c.initTarget(st, existed), records
+	if c.targetBlocked != "" {
+		c.log().WarnContext(ctx, "host builds refused: target state", "reason", c.targetBlocked)
+	}
 	for _, d := range records {
 		note := ""
 		switch {
@@ -258,16 +279,30 @@ func (c *Controller) syncLocked(ctx context.Context) {
 }
 
 func (c *Controller) sync(ctx context.Context) error {
+	c.targetMu.Lock()
 	head, err := c.Repo.Fetch(ctx)
 	if err != nil {
+		c.targetMu.Unlock()
 		// The current plan stays: it describes the node against the last
 		// verified commit.
 		return fmt.Errorf("fetch: %w", err)
 	}
 	c.mu.Lock()
-	c.head = head
+	ref := TargetRef{Commit: head}
+	if c.state.Pinned != "" {
+		ref = TargetRef{Commit: c.state.Pinned, Pinned: true}
+	}
+	// The target generation is durable before the head is published.
+	next, err := c.setTarget(c.state, ref, false)
+	if err != nil {
+		c.mu.Unlock()
+		c.targetMu.Unlock()
+		return err
+	}
+	c.state, c.head, c.targetSynced = next, head, true
 	cache, lastGood, st := c.cache, c.lastGood, c.state
 	c.mu.Unlock()
+	c.targetMu.Unlock()
 
 	target, lastApplied := head, st.LastApplied
 	if st.Pinned != "" {
@@ -609,6 +644,9 @@ func (c *Controller) deploy(ctx context.Context, d *Deployment) {
 func (c *Controller) Wait() {
 	c.deployments.Wait()
 	c.hostEvals.Wait()
+	if c.Builds != nil {
+		c.Builds.Wait()
+	}
 }
 
 var refPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
@@ -659,22 +697,27 @@ func (c *Controller) Pin(ctx context.Context, ref string, uid uint32) (Status, e
 	if err == nil {
 		_, err = c.Repo.Verify(ctx, sha, "")
 	}
+	c.targetMu.Lock()
 	c.mu.Lock()
 	approver := fmt.Sprintf("uid:%d", uid)
 	if err != nil {
 		c.record(ctx, KindPin, ref, "", approver, err)
 		c.mu.Unlock()
+		c.targetMu.Unlock()
 		return Status{}, fmt.Errorf("%w: %w", ErrInvalidAction, err)
 	}
 	st := c.state
 	st.Pinned = sha
-	if err := c.saveState(st); err != nil {
+	st, err = c.setTarget(st, TargetRef{Commit: sha, Pinned: true}, true)
+	if err != nil {
 		c.mu.Unlock()
+		c.targetMu.Unlock()
 		return Status{}, err
 	}
 	c.state = st
 	c.record(ctx, KindPin, sha, sha, approver, nil)
 	c.mu.Unlock()
+	c.targetMu.Unlock()
 	c.syncLocked(ctx)
 	return c.Status(), nil
 }
@@ -687,20 +730,28 @@ func (c *Controller) Unpin(ctx context.Context, uid uint32) (Status, error) {
 	if err := c.notBusy(); err != nil {
 		return Status{}, err
 	}
+	c.targetMu.Lock()
 	c.mu.Lock()
 	if c.state.Pinned == "" {
 		c.mu.Unlock()
+		c.targetMu.Unlock()
 		return Status{}, fmt.Errorf("%w: no commit is pinned", ErrInvalidAction)
 	}
 	st := c.state
 	st.Pinned = ""
-	if err := c.saveState(st); err != nil {
+	st, err := c.setTarget(st, TargetRef{Commit: c.head}, true)
+	if err != nil {
 		c.mu.Unlock()
+		c.targetMu.Unlock()
 		return Status{}, err
 	}
 	c.state = st
+	if c.head == "" {
+		c.targetSynced = false // the head is known again after the next fetch
+	}
 	c.record(ctx, KindUnpin, "", "", fmt.Sprintf("uid:%d", uid), nil)
 	c.mu.Unlock()
+	c.targetMu.Unlock()
 	c.syncLocked(ctx)
 	return c.Status(), nil
 }

@@ -345,11 +345,49 @@ pkgs.testers.runNixOSTest {
           hv.wait_until_succeeds(f"grep -q GATE {STATE}/builds/{bid}/journal", timeout=120)
           main = hv.succeed(f"systemctl show -p MainPID --value {UNIT}").strip()
           hv.wait_until_succeeds(f"grep -q '^State:.*T' /proc/{main}/status")
-          hv.succeed(f"nix-store --delete --ignore-liveness {out_of(dep)}")
+          d = out_of(dep)
+          gpid = gate_pid(bid)
+
+          def snap(tag):
+              # Read-only evidence (monotonic uptime first); never changes
+              # the store, the roots or the processes.
+              print(f"EVIDENCE {tag}:", hv.execute(
+                  "cat /proc/uptime; "
+                  f"echo valid=$(nix-store --check-validity {d} >/dev/null 2>&1 && echo yes || echo no); "
+                  f"stat -c 'ino=%i dev=%d' {d} 2>&1; "
+                  f"echo main=$(grep ^State: /proc/{main}/status 2>&1); "
+                  f"echo gate=$(grep ^State: /proc/{gpid}/status 2>&1) exe=$(readlink /proc/{gpid}/exe 2>&1); "
+                  f"nix-store -q --referrers {d} 2>&1; nix-store -q --roots {d} 2>&1; "
+                  f"ls -l {STATE}/gcroots/inputs/{bid}/ 2>&1")[1])
+
+          snap("before-delete")
+          # The premise, part 1: the client is still held at the gate (the
+          # gate process is alive and has not exec'd Nix; nothing reached
+          # the daemon; no GATE_RELEASED). Before the faultpoint fix
+          # (Increment 16) a self-directed SIGSTOP could let the probe run
+          # past the fault point and release the gate before it stopped.
+          gexe = hv.execute(f"readlink /proc/{gpid}/exe")[1].strip()
+          gstate = hv.execute(f"grep ^State: /proc/{gpid}/status")[1].split()
+          assert gexe.endswith("/bin/execprobe") and len(gstate) > 1 and gstate[1] in ("S", "D"), ("premise: the gate was released", gexe, gstate)
+          assert gpid and not daemon_saw(gpid), "premise: the gated client reached the daemon before release"
+          hv.fail(f"grep -q GATE_RELEASED {STATE}/builds/{bid}/journal")
+          st, out = hv.execute(f"nix-store --delete --ignore-liveness {d} 2>&1")
+          print("EVIDENCE delete:", st, out.strip()[-600:])
+          snap("after-delete")
+          # The premise, part 2: the rooted input is gone
+          # (by store validity and filesystem, not by the deletion's exit
+          # status) while the controller is still stopped before release.
+          assert st == 0 and not valid(d) and hv.execute(f"test -e {d}")[0] != 0, "premise: the input was not deleted"
+          assert hv.succeed(f"grep ^State: /proc/{main}/status").split()[1] == "T", "premise: the controller resumed before the deletion"
           hv.succeed(f"kill -CONT {main}")
           hv.wait_until_succeeds(f"systemctl show -p ActiveState --value {UNIT} | grep -qx inactive", timeout=180)
           r = json.loads(hv.succeed(f"cat {OUT}").strip().splitlines()[-1])
           print("RESULT unexpected build:", json.dumps(r))
+          snap("after-realization")
+          print("EVIDENCE records:", records(bid))
+          print("EVIDENCE monitor.log:", hv.execute(f"cat {STATE}/builds/{bid}/monitor.log")[1][-3000:])
+          print("EVIDENCE daemon:", hv.execute("journalctl -u nix-daemon.service -o short-monotonic --no-pager | tail -n 15")[1])
+          print("EVIDENCE top valid:", valid(out_of(top4)))
           assert r["classification"]["state"] not in ("", "SUCCEEDED"), r
           ev = json.loads(hv.succeed(f"cat {STATE}/builds/{bid}/evidence/1.json"))
           print("RESULT unexpected build monitor:", ev["monitor"]["violation"], "kill:", ev["killReason"])

@@ -345,7 +345,7 @@ approved exceptions are the installer, the root-only attestation producer
 | # | Operation (command) | Caller | Gate | GC roots | Builds / substitution | Output locks | Can affect T2–T4 observation |
 |---|---|---|---|---|---|---|---|
 | 1 | Workload IR evaluation (`nix eval --json …strata.ir`, offline, pure, no IFD, `substitute false`) | `Controller.sync` → `RemoteEvaluator.IR` → evaluation service | Shared, for the whole request | temporary roots of its daemon worker only | none (IFD off); copies the flake source into the store | may hold `<path>.lock` of a source path being added ([C] `libstore/local-store.cc:1268-1276`) | yes: its worker is in the daemon cgroup (T2/T3 idle rule) and its locks are on the store device (D13) |
-| 2 | Host system evaluation (`nix derivation show`, PR 5a) | `Controller.EvaluateHost` and VALIDATING → `RemoteEvaluator.System` | Shared | temporary only | writes `.drv` files; no build | may hold `.drv` path locks while adding | yes, as row 1 |
+| 2 | Host system evaluation (`nix derivation show`, PR 5a) | `Controller.EvaluateHost` → `RemoteEvaluator.System` (VALIDATING only re-confirms the recorded result and runs no Nix, §3 N60) | Shared | temporary only | writes `.drv` files; no build | may hold `.drv` path locks while adding | yes, as row 1 |
 | 3 | Derivation closure metadata (`nix derivation show --recursive <top.drv>`) | planner (§5.2) | Shared | none | none (reads) | none | yes: worker present while it runs |
 | 4 | Validity checks (`nix-store --check-validity`), fixed-output paths (`nix-store --query --outputs`) | planner, root verification, T5 | Shared | none | none | none | worker present while it runs |
 | 5 | Dry-run (`nix-store --realise --dry-run '<top.drv>!out'`) | planner (§5.4) | Shared | none | none: returns before `buildPaths` ([C] `nix-store.cc:170-174`) | none | worker present while it runs |
@@ -394,8 +394,23 @@ build's `registration.json` (§12.1). Lock order `syncMu → targetMu → hostMu
 → c.mu` (plus `nixGate`, `jmu`, §2.1). `targetMu` covers the actual Git ref
 update (`Repo.Fetch`), `c.head`, pin and unpin with `state.Pinned`
 persistence, and the final check; it is released before `syncLocked`.
-VALIDATING obtains the evaluated system for the snapshotted target through
-the PR 5a evaluation path. Freshness is rechecked in the final check
+**Evaluation and admission (N60, decided 2026-12-01).** Evaluation and
+build creation are separate operations; creating a build never starts an
+evaluation. A build request requires an existing successful evaluation of
+the current target (PR 5a evaluation path, by the verified client, N48)
+whose commit, node and evaluation target match the current target; without
+one the request is refused `refused-target-state` and nothing is written;
+an evaluation of another target is refused `stale`. Admission records the
+evaluated system's identity, including its `.drv` and output paths, in the
+build identity (`registration.json`, §12.1). VALIDATING re-confirms the
+evaluated system and its identity: it compares the controller's current
+recorded evaluation with the admitted one and runs no evaluation; if the
+evaluation is missing by then (`refused-target-state`) or changed or
+mismatched (`stale`), the build ends FAILED with that refusal before
+planning, so always before any build execution. After a controller
+restart, host evaluations are not persisted (PR 5a): the target must be
+synchronized in the new process and evaluated again before another build
+is admitted. Freshness is rechecked in the final check
 immediately before BUILDING; the final check and the BUILDING journal record
 are atomic under `targetMu`; a moved target gives `stale`. Builds are refused
 until the epoch's first sync; a missing `state.json` with existing records
@@ -404,6 +419,30 @@ gives `refused-target-state` (D4); a corrupt one stops the controller
 All Nix arguments are fixed or strictly validated store paths; nothing is
 passed through a shell; no flake input is fetched. Tests [I]: unit race,
 real-Git race, restart cases, lock-order checker.
+
+**Target epoch and generation (decided 2026-12-01, stage 5b-7;
+implementation notes Increment 15).** The *target epoch* is a random
+128-bit ID created when the controller's state is first created and
+persisted in `state.json`. Lost or recreated state gives a new epoch; an
+old epoch is never reused. While build records exist and the state has no
+epoch (state missing or recreated), no epoch is minted and builds are
+refused `refused-target-state` (D4). The *target generation* is a counter
+in the same state, incremented under `targetMu` at every change of the
+target (the branch head moving the target, pin, unpin) and persisted
+durably (file fsync, rename, directory fsync) before the new target is
+published; a restart with an unchanged target keeps both. The controller's
+systemd `InvocationID` is not the epoch: a restart doesn't invalidate
+plans whose persisted target is still current. A plan is stale if the
+epoch or the generation differs, as well as commit, tree, lock, node or
+evaluation client. Builds are refused until the epoch's first successful
+synchronization in the controller process; a malformed epoch or an
+inconsistent target in the state refuses builds (fail closed) without
+affecting the workload pipeline. The final check compares the target under
+`targetMu`; Nix operations (attestation reader, client guard, root
+verification) run before it, outside `targetMu`, and the gap between them
+and the `FINAL_CHECK` record is closed by realisation's own preconditions
+(the plan's client and attested daemon, §9.1), which refuse with
+`refused-nix-version` or `refused-configuration` before any `GATE`.
 
 ## 4. Derivation JSON
 
@@ -621,6 +660,20 @@ options, parsed strictly against `printMissing` [C] `libmain/shared.cc:61-110`:
 - The parsed set must equal B exactly. Both empty means nothing is realised
   beyond root verification. Mismatch or parse failure gives
   `refused-plan-mismatch` and no build starts.
+
+*Implemented (5b-7, implementation notes Increment 15):* the order above
+is the controller's build workflow (`internal/buildctl`). Each plan is
+written to `plans/<n>.json` and journaled `PLAN {n, planId, sha256,
+bSha256, fSha256}`. A frontier path found invalid immediately before its
+registration is not registered (nothing written) and the re-plan picks it
+up (step 4; the §5.5 test "a present output deleted between steps 2 and
+3"); coverage (step 6) still requires a verified root for every path of
+the final frontier. Every registration is preceded and followed by a
+check that the attested daemon instance and the verified client are the
+plan's (N53): a change before refuses with nothing written; a change
+after V leaves the intent **unresolved** (no `ROOT_CREATED`, nothing
+removed, §11.5.1 settles it at startup) and the build is refused
+`refused-configuration` (or `refused-nix-version`).
 
 **Tests [I]:** valid empty set accepted; malformed empty-looking response
 refused; non-empty response with an unexpected derivation refused; valid
@@ -1816,6 +1869,20 @@ build --out-link` for `.drv` and output roots, across a controller restart,
 a daemon restart and a reboot, plus the interruption states that §11.4,
 §11.5.1 and §11.7 now handle and the fail-closed sync point 1 outcome.
 
+*Implemented (5b-7):* condition 7's unresolved-intent part is checked
+first, so that RS4's reply names the intent whatever the build's state (an
+unresolved input-root intent exists only in a build that never reached
+`BUILDING`, §11.5.2 rule 5, i.e. a FAILED build). A refused attempt is
+journaled `ROOT_RECOVERY_REFUSED {uid, condition}` and changes nothing
+else. The intent of the operation is `RECOVERY {decision: recover-root,
+uid, link, path}`, journaled before Nix runs; an interrupted attempt is
+settled at startup by V only (§12.4: holds → `ROOT_RECOVERED`; otherwise
+`ROOT_RECOVERY_REFUSED`, the operator may retry). The attestation is
+required unchanged around the re-registration (N53). It applies to build
+roots of both kinds (`build`, realised; `output`, no-op, §11.8). Startup
+(§11.5 row 2) re-registers a created root of any kind whose automatic
+entry is missing, with the same attestation check.
+
 ### 11.7 Temporary links of interrupted registrations
 
 **Origin [C].** Before the `rename`, Nix creates the link under the name
@@ -1881,6 +1948,42 @@ is idempotent; an interrupted pass is simply repeated.
 | TL5 | cleanup interrupted after removing one of two candidates, then retried | second pass removes the rest; `complete`; same final state as an uninterrupted pass |
 | TL6 | directory still non-empty after safe cleanup (an unknown entry) | root release reported complete, cleanup reported with the remaining entry, directory kept, nothing else removed |
 
+### 11.8 No-op output root (decided 2026-12-01, stage 5b-7)
+
+A build whose verified plan has an empty build set (N51, §21 item 12) is
+not realised. Its output is kept by an **output root** (`ROOT_INTENT
+{kind: output}`): the logical link `<gcroots>/builds/<id>` → the build's
+registered output, created by the §5.3 registration mechanism with every
+guard (the K5 stream contract, guard 7, N45 durable publication, V and the
+automatic entry, N53), never by realisation; registration can't build
+([C] §5.3, [D] K5). It is a distinct kind with its own interrupted-intent
+settlement: §11.5.1 applied to it in the build root's directory, because
+the only actor that may have created the link is the registration client.
+It is settled only in a journal without realisation records (no `GATE`, no
+`kind: build` intent); otherwise it stays unresolved (fail closed). A
+`kind: build` intent is never settled by startup recovery (§11.5.2 rule 7,
+RS5, unchanged). Release: a FAILED build's output root is released with
+its other roots; a SUCCEEDED no-op's output root is a build root for
+retention (§11.4) and `recover-root` (§11.6). A logical link is never
+taken as proof of protection: only `ROOT_CREATED` after V is.
+
+**No-op sequence.** After the dry-run (empty, equal to B) and coverage,
+the final check journals `FINAL_CHECK {identity, noop: true}` (no
+`BUILDING`); then the output root is registered; the output's validity,
+the root (V) and the plan's Nix context are re-checked; the no-op evidence
+`noop/1.json` (plan, empty dry-run hash, output valid, root verified,
+daemon and client) is written durably and journaled `NOOP {n, sha256,
+planId, outPath}`, **the commit point**; then `STATE` and `TERMINAL
+{SUCCEEDED, already-present, noop: true}`, then the input roots' release.
+No `GATE`, build stream, `monitor.log`, build-root intent or evidence
+snapshot is created; `Realize` is never called (its N51 refusal is kept).
+If the output is invalid, missing or its root can't be verified, the build
+is refused (`refused-input-unprotected`, or the provenance code) and ends
+FAILED; it never becomes `already-present`. Startup recovery completes a
+committed `NOOP` whose evidence verifies (like a committed `EVIDENCE`,
+§2); an uncommitted or damaged one ends FAILED `interrupted-before-build`
+(nothing was built). It never runs the no-op path again.
+
 ## 12. Build journal and records (I2)
 
 The encoding follows the executor journal of
@@ -1936,6 +2039,8 @@ file size and refuses to append if the actual size differs.
 | `RESOLVE_REFUSED {uid, observations}`, `RESOLUTION {uid, conclusion, evidence sha256}` | §9.3 |
 | `ROOT_RECOVERED {uid}`, `ROOT_RECOVERY_REFUSED {uid, condition}` | §11.6 |
 | `RECOVERY {observed, decision}` | each startup decision |
+| `NOOP {n, sha256, planId, outPath}` | no-op commit point (§11.8, 5b-7) |
+| `RECOVERY {decision: recover-root, uid, link, path}` | recover-root intent (§11.6, 5b-7) |
 
 ### 12.3 Verification at startup and torn tails
 
@@ -2139,6 +2244,22 @@ in the store; this does not establish that the build succeeded".
 `buildAdmission`. No CLI output treats the client process's exit or a valid
 output path as success.
 
+*Implemented (5b-7, implementation notes Increment 15):* the §13.2
+endpoints and §13.3 commands are implemented (`internal/controller`,
+`internal/hostcli`). **Enablement is unchanged:** the routes are
+registered only in builds made with the test-only `faultinject` tag;
+production builds serve none of them (404) and the CLI then says host
+builds aren't enabled; production enablement is 5b-8. A 409 body adds
+`buildId` (the blocking build) and `conditions` (the conditions not
+established) to `{error, code}`. A create request needs a successful
+evaluation of the current target by the verified planning client (N48):
+without one it is refused `refused-target-state` (N60, implementation
+notes). The configuration resource's `build` and `buildAdmission` fields
+appear only where the routes are enabled. Mutating requests journal the
+caller UID (`ADMITTED`, `RESOLVE_REFUSED`, `RESOLUTION`,
+`ROOT_RECOVERED`, `ROOT_RECOVERY_REFUSED`, recover-root intent); a
+refused create writes nothing.
+
 ## 14. Messages
 
 UNCERTAIN messages state that Nix may have built and registered outputs and
@@ -2226,13 +2347,14 @@ row or column and is PENDING unless stated. Evidence locations: *VR* =
 | S1 | offline build through the Strata path | VM (implementation) or hv-02 (P2) | §16 | SUCCEEDED; dry-run = B = executed; no canary request; no activation | PENDING (spike capability only: VR §9) | VR §9 (capability) | merge |
 | S2 | GC roots, races, recovery, release ordering | VM | input and build roots, GC races, §11.4–11.7, K6 cases | as §11 | spike PASS (VR §3); K6 interruption findings (VR §17) addressed by design only; implementation PENDING | VR §3, §17 | merge |
 | RC | interrupted registration recovery | unit + VM fault injection | RC1–RC8 and the recovery-crash cases (§11.5.1) | §11.5.1 table | **PASS** at unit and VM level (`nixos-host-roots`, real kills and GC liveness; RC2/RC3's Nix-internal crash both inside the unit via an LD_PRELOAD rename interposer and outside it via strace) | implementation notes, Increments 8–9 | 5b-4; merge (S8) |
-| RS | registration vs execution state | unit + VM | RS1–RS5 (§11.5.2) | §11.5.2 table | RS1, RS2, RS5 PASS (unit + VM); RS3 PASS (unit); **RS4 PARTIAL** (`recover-root` is 5b-7) | implementation notes, Increment 8 | 5b-4, 5b-7; merge |
+| RS | registration vs execution state | unit + VM | RS1–RS5 (§11.5.2) | §11.5.2 table | RS1, RS2, RS5 PASS (unit + VM); RS3 PASS (unit); **RS4 PASS** (unit + VM `nixos-host-build`, 5b-7: 409 `not-eligible` naming the unresolved intent, nothing changed) | implementation notes, Increments 8, 15 | merge |
 | TL | temporary-link cleanup | unit + VM | TL1–TL6 (§11.7) | §11.7 table | TL1–TL6 PASS (unit + VM) | implementation notes, Increments 8–9 | 5b-4; merge |
 | JD | journal durability (§12.2 ordering) | unit + VM | durability states; process kills at each append boundary; hard VM stop | §12.2–12.3 | unit, process-kill and hard-VM-stop PASS; **physical power loss PENDING** | implementation notes, Increment 9 | merge (S8) |
 | N45 | durable root publication and release (§11.4) | unit + VM | fsync ordering and failure tests; process kills and hard VM stops at every new boundary; GC liveness | §11.4 N45 | **implementation-verified at unit and VM level** (hard VM stop, not physical power loss); physical power loss PENDING | implementation notes, Increment 10 | merge (S8, P-hardware) |
 | S3 | output-lock association and idle census | VM; hv-02 (P1) | matcher, observation, D13 tests, L1–L5 | §8 | spike PASS (VR §4, §15 K1, K2); implementation PENDING | VR §4, §15 | merge |
 | S4 | cancellation and daemon-worker termination | VM | T1–T3 collectors, window, refusal unless `use-cgroups = false` | §8, §2.1 | spike PASS (VR §5); implementation **PASS** unit + VM (`nixos-host-exec`: self-exit, idle, daemon restart, controller kill, external client kill) | VR §5; implementation notes, Increments 13–14 | merge |
-| X6 | 5b-6 realisation (start gate, monitor, T1 Path A/B, window, evidence, recovery) | unit + VM | gate crash points, Nix-not-started proof, monitor violations, Path B, classifications, RS5 preservation, empty-set refusal, N50, mutations | §2, §5.5, §6, §8, §9, §11.5.2, §12 | **PASS** unit + VM (Increments 13–14). §21 item 10 decided (RS5 kept), N51 decided (empty B refused before the gate; T4 unchanged), N50 accepted and hardened. The no-op path itself is 5b-7 | implementation notes, Increments 13–14 | merge |
+| X6 | 5b-6 realisation (start gate, monitor, T1 Path A/B, window, evidence, recovery) | unit + VM | gate crash points, Nix-not-started proof, monitor violations, Path B, classifications, RS5 preservation, empty-set refusal, N50, mutations | §2, §5.5, §6, §8, §9, §11.5.2, §12 | **PASS** unit + VM (Increments 13–14). §21 item 10 decided (RS5 kept), N51 decided (empty B refused before the gate; T4 unchanged), N50 accepted and hardened. The no-op path itself is 5b-7. The intermittent SUCCEEDED of the "unexpected build activity" subtest (Increment 15) was a race in the test-only `pause` fault action, not in realisation; corrected, the premise is now asserted, re-verified under concurrent VM load (Increment 16) | implementation notes, Increments 13–14, 16 | merge |
+| X7 | 5b-7 controller integration (target epoch and generation, §5.4 workflow, N53, no-op, resolution, recover-root, API/CLI) | unit + VM | target race and restart cases, freshness at every boundary, daemon and client changes, crash at every durable transition, no-op commit point, RS4, retention | §3, §5.4, §9.3, §11.6, §11.8, §13 | **PASS** unit + VM (`nixos-host-build`, executed) | implementation notes, Increment 15 | merge |
 | S5 | daemon-effective configuration attestation | VM | 13-case matrix and §10 tests with the Go producer, `Type=exec` drop-in | §10 | spike PASS (VR §6, §15 K3, K4); implementation PENDING | VR §6, §15 | merge |
 | S6 | derivation JSON and multi-output | unit + VM | decoder, dry-run (incl. empty set), monitor tests | §4–§6 | spike PASS (VR §7); decoder, planner and dry-run (incl. empty set, multi-output) **PASS** unit + VM (`nixos-host-plan`); build-client monitor tests PENDING (5b-6) | VR §7; implementation notes, Increments 3, 11 | merge |
 | S7 | timing and resources | VM + hv-02 (P3) | build duration, memory peak, store growth, root count, window and resolve durations | recorded; within D9 bounds | PENDING | — | merge (measurement) |
@@ -2244,9 +2366,9 @@ row or column and is PENDING unless stated. Evidence locations: *VR* =
 | D13 | missing-lock rule | unit + VM + hv-02 | §8.4 tests; P1 (b) | rule holds; attainable on hv-02 | conditional; PENDING | VR §15 (K1 premises) | merge (via P1) |
 | B5 | completeness, reboot, copied marker | unit + VM | §9.2 tests | §9.2 outcomes | PENDING | — | merge (S8) |
 | J | journal | unit + VM crash | J1–J12 | §12 | PENDING | — | merge (S8) |
-| AD | D10 admission | unit + VM | AD1–AD6 (§9.4): unresolved UNCERTAIN without T1; with T1 but not T2; with T1 but not T3; with T1–T4 but unresolved; after successful resolution; `journal-corrupt` | AD1–AD4, AD6 refused `refused-orphan-build`; AD5 admitted; blocking records, journals and roots unchanged | PENDING | — | merge |
+| AD | D10 admission | unit + VM | AD1–AD6 (§9.4): unresolved UNCERTAIN without T1; with T1 but not T2; with T1 but not T3; with T1–T4 but unresolved; after successful resolution; `journal-corrupt` | AD1–AD4, AD6 refused `refused-orphan-build`; AD5 admitted; blocking records, journals and roots unchanged | **PASS** unit (`buildctl` `TestAdmission`, `TestJournalCorruptBlocks`, `hostbuild` admission tests) + VM (`nixos-host-build`: UNCERTAIN after a controller kill blocks, a refused resolve and a restart keep it blocked, resolution reopens). Reboot case: unit only | implementation notes, Increment 15 | merge |
 | G | `nixGate` coverage | unit | source test (no Nix outside `nixexec`); window excludes rows 1–8; lock-order checker | §2.2 | source test **PASS** (unit, with 24 bypass mutations and a live mutation); rows 1–8 shared and `BuildClient` slot unit PASS; window exclusion and lock-order checker PENDING (5b-6/5b-7) | implementation notes, Increment 11 | merge |
-| A | API and CLI contract | unit + VM | every §13 endpoint and code, CLI exit codes, disabled routes before 5b-8 | §13 | PENDING | — | merge |
+| A | API and CLI contract | unit + VM | every §13 endpoint and code, CLI exit codes, disabled routes before 5b-8 | §13 | **implemented (5b-7), PASS** unit (handlers in test builds; production 404) + VM (`nixos-host-build`, test build). Production enablement is 5b-8 | implementation notes, Increment 15 | 5b-8; merge |
 | C | classifier | unit | C1–C15, E1–E8 | §2 | PENDING | — | 5b-1; merge |
 | P1 | hv-02 lock association and census | hv-02 | §17 | §17 | PENDING | — | **merge-time hard gate** |
 | P5 | hv-02 daemon environment | hv-02 | §17 | allowlist confirmed or extended with evidence | PENDING | — | merge-time check |
@@ -2342,6 +2464,25 @@ of every stage is a separate decision.
     T4's empty-planned-lock-set rule, §8, is unchanged.)*
 
 ## 22. Scope of this revision
+
+**5b-7 review (2026-12-01; implementation notes Increment 16):** no
+design text changed. §13 implementation note: the interpretation formerly
+numbered N52 (a duplicate of Increment 13's N52) is N60. §18 X6 row: the
+test-only fault-injection race behind the intermittent `nixos-host-exec`
+result. N60 decided: §3 now states that a build request needs an existing
+evaluation of the current target, admission records its identity (§12.1,
+unchanged), and VALIDATING re-confirms the evaluated system and its
+identity without evaluating; §2.2 row 2's caller column corrected
+accordingly. Documentation only; no behaviour changed.
+
+**Stage 5b-7 decisions and implementation (2026-12-01):** §3 target
+epoch and generation (decided: persisted epoch and counter); new §11.8
+(decided: the no-op is SUCCEEDED `already-present` with a registered output
+root of a distinct kind); §5.4, §11.6 and §13 implementation notes; §12.2
+`NOOP` and the recover-root intent; §18 rows. Unchanged: §13.1 enablement
+(routes only in test builds until 5b-8), D10, RS5 and §11.5.2 rule 7, K5,
+K6 ownership and N45 ordering, N19, N34–N36, N46–N51, T1–T4, B1–B6, the
+monitor, the start gate and the Nix execution boundary.
 
 **5b-6 review decisions (2026-12-01):** §9.1 N50 note; §11.5
 scope and §11.5.2 rule 7 (§21 item 10 decided: RS5 kept); §21 items 10

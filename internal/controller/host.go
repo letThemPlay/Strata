@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/letthemplay/Strata/internal/buildctl"
+	"github.com/letthemplay/Strata/internal/hostbuild"
 )
 
 // Host evaluation states.
@@ -171,6 +174,16 @@ type HostConfiguration struct {
 	BootState          string          `json:"bootState"`
 	BootReason         string          `json:"bootReason,omitempty"`
 	Note               string          `json:"note"`
+	// Build and BuildAdmission are the host builds (§13.2); present only
+	// where the host-build API is enabled.
+	Build          *BuildStatus         `json:"build,omitempty"`
+	BuildAdmission *hostbuild.Admission `json:"buildAdmission,omitempty"`
+}
+
+// BuildStatus is the configuration resource's build part (§13.2).
+type BuildStatus struct {
+	Current       *buildctl.Summary `json:"current"`
+	LastSucceeded *buildctl.Summary `json:"lastSucceeded"`
 }
 
 // NodeInfo is a node the controller manages (GET /api/v1/nodes).

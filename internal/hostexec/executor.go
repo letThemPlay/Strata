@@ -110,6 +110,8 @@ type Executor struct {
 	Deadline time.Duration
 	// WindowInterval and WindowBound default to §2.1's 250 ms and 120 s.
 	WindowInterval, WindowBound time.Duration
+	// ResolveBound bounds a resolution's T2–T4 observation (D9: 600 s).
+	ResolveBound time.Duration
 	// Readlink reads the build root link (nil: os.Readlink; tests).
 	Readlink func(string) (string, error)
 	// PathB collects the Path B inputs at startup recovery (nil: the real
@@ -267,11 +269,17 @@ func (x *Executor) preconditions(ctx context.Context, j *buildjournal.Journal, p
 	}
 	bin, version, err := x.Nix.Client(ctx)
 	if err != nil || bin != plan.Identity.Nix.ClientBinary || version != plan.Identity.Nix.ClientVersion {
-		return root, Attested{}, pre("the verified Nix client is not the plan's (%s %s, %v)", bin, version, err)
+		return root, Attested{}, fmt.Errorf("%w: %w", ErrPrecondition, &hostbuild.RefusalError{
+			Code:   hostbuild.RefusedNixVersion,
+			Reason: fmt.Sprintf("the verified Nix client is not the plan's (%s %s, %v)", bin, version, err),
+		})
 	}
 	att, err := x.Attestation()
 	if err != nil || att.InvocationID != plan.Identity.Nix.DaemonInvocation {
-		return root, Attested{}, pre("the attested daemon is not the plan's (%s, %v)", att.InvocationID, err)
+		return root, Attested{}, fmt.Errorf("%w: %w", ErrPrecondition, &hostbuild.RefusalError{
+			Code:   hostbuild.RefusedConfiguration,
+			Reason: fmt.Sprintf("the attested daemon is not the plan's (%s, %v)", att.InvocationID, err),
+		})
 	}
 	adm, err := x.Domain()
 	if err != nil || adm.State != hostbuild.AdmissionBusy || adm.BlockingBuild != reg.BuildID {
@@ -578,7 +586,13 @@ func (x *Executor) terminal(j *buildjournal.Journal, ev hostbuild.Evidence, n in
 
 // writeEvidence writes evidence/<n>.json durably and immutably.
 func writeEvidence(buildDir string, n int, data []byte) error {
-	dir := filepath.Join(buildDir, "evidence")
+	return writeImmutable(buildDir, "evidence", n, data)
+}
+
+// writeImmutable writes <sub>/<n>.json in the build directory: temporary
+// file, fsync, rename (never over an existing file), directory fsync.
+func writeImmutable(buildDir, sub string, n int, data []byte) error {
+	dir := filepath.Join(buildDir, sub)
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("evidence directory: %w", err)
 	}

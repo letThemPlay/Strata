@@ -99,10 +99,23 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		Version:    version.Get().Version,
 	}
 
+	if cfg.HostBuild != nil {
+		c.Builds = newBuilds(c, *cfg.HostBuild, stateDir, gate, logger) //nolint:contextcheck // wiring only; its closures run within later operations
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := c.Init(ctx); err != nil {
 		return err
+	}
+	// Host build startup recovery runs before the API is served (§2). If it
+	// can't complete, host builds stay unavailable (fail closed); the
+	// workload pipeline is unaffected.
+	if c.Builds != nil {
+		if err := c.Builds.Recover(ctx); err != nil {
+			logger.ErrorContext(ctx, "host build recovery failed: host builds are unavailable", "error", err)
+			c.Builds = nil
+		}
 	}
 	listener, err := agent.SystemdListener()
 	if err != nil {

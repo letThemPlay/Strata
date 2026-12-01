@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/letthemplay/Strata/internal/faultpoint"
@@ -39,15 +40,42 @@ const (
 	HeadFile         = "head.json"
 )
 
-// Registration is the build's immutable anchor (§12.1). This slice carries
-// the fields the root lifecycle needs; the full identity of §3 is added
-// with the controller integration (5b-7).
+// Registration is the build's immutable anchor (§12.1): the exact build
+// identity (§3), written once at admission. Identity, RequesterUID,
+// ControllerInvocation and StrataVersion are written by the controller
+// integration (5b-7); test drivers of earlier stages write only the root
+// lifecycle's fields.
 type Registration struct {
 	Schema    string `json:"schema"`
 	BuildID   string `json:"buildId"`
 	OutPath   string `json:"outPath"`
 	NixClient string `json:"nixClient"`
 	CreatedAt int64  `json:"createdAt"`
+
+	Identity             *Identity `json:"identity,omitempty"`
+	RequesterUID         *int64    `json:"requesterUid,omitempty"`
+	ControllerInvocation string    `json:"controllerInvocation,omitempty"`
+	StrataVersion        string    `json:"strataVersion,omitempty"`
+}
+
+// Identity is the exact build identity of §3: the source, the node and
+// attribute evaluated, the controller's target epoch and generation at
+// admission, the evaluated derivation and output, and the Nix executable
+// that evaluated them (N48).
+type Identity struct {
+	Repository       string `json:"repository"`
+	Branch           string `json:"branch"`
+	Pinned           bool   `json:"pinned"`
+	Commit           string `json:"commit"`
+	Tree             string `json:"tree"`
+	FlakeLock        string `json:"flakeLock"`
+	Node             string `json:"node"`
+	EvaluationTarget string `json:"evaluationTarget"`
+	TargetEpoch      string `json:"targetEpoch"`
+	TargetGeneration uint64 `json:"targetGeneration"`
+	DrvPath          string `json:"drvPath"`
+	OutPath          string `json:"outPath"`
+	EvaluationClient string `json:"evaluationClient"`
 }
 
 // knownType reports whether t is a record type of §12.2. Anything else is
@@ -58,7 +86,7 @@ func knownType(t string) bool {
 		"FINAL_CHECK", "GATE", "GATE_RELEASED", "MONITOR", "CLIENT_EXIT", "PATH_B", "EVIDENCE",
 		"TERMINAL", "ROOTS_RELEASE_INTENT", "ROOTS_RELEASED", "ROOT_REREGISTERED", "ROOT_MISSING",
 		"ROOT_TARGET_INVALID", "ROOT_MISMATCH", "RESOLVE_REFUSED", "RESOLUTION", "ROOT_RECOVERED",
-		"ROOT_RECOVERY_REFUSED", "RECOVERY", "TMP_CLEANUP":
+		"ROOT_RECOVERY_REFUSED", "RECOVERY", "TMP_CLEANUP", "NOOP":
 		return true
 	}
 	return false
@@ -110,9 +138,11 @@ type Verification struct {
 	Corrupt     string // reason, "" if not corrupt
 }
 
-// Journal is an open build journal. Not safe for concurrent use (§12.2:
-// appends for one build are serialized by the caller).
+// Journal is an open build journal. Its methods are safe for concurrent
+// use: mu is the per-build journal mutex jmu of §2.1/§12.2, a leaf lock
+// (held only inside these methods; it takes no other lock).
 type Journal struct {
+	mu      sync.Mutex
 	dir     string
 	regHash string
 	records []Record
@@ -126,10 +156,18 @@ type Journal struct {
 func (j *Journal) Dir() string { return j.dir }
 
 // Records returns the verified records.
-func (j *Journal) Records() []Record { return append([]Record(nil), j.records...) }
+func (j *Journal) Records() []Record {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]Record(nil), j.records...)
+}
 
 // Corrupt returns the corruption reason, or "".
-func (j *Journal) Corrupt() string { return j.corrupt }
+func (j *Journal) Corrupt() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.corrupt
+}
 
 // Registration reads the build's registration.
 func (j *Journal) Registration() (Registration, error) {
@@ -186,6 +224,9 @@ func readRegistration(dir string) (Registration, error) {
 	var reg Registration
 	if err := dec.Decode(&reg); err != nil || reg.Schema != RegistrationSchema || !buildIDPattern.MatchString(reg.BuildID) {
 		return Registration{}, fmt.Errorf("registration.json is invalid")
+	}
+	if reg.Identity != nil && reg.Identity.OutPath != reg.OutPath {
+		return Registration{}, fmt.Errorf("registration.json is invalid: the identity's output is not the registered output")
 	}
 	return reg, nil
 }
@@ -444,6 +485,8 @@ func encodeBody(r Record) ([]byte, error) {
 // Append durably appends one record (§12.2). It refuses on a corrupt
 // journal and when the file's size differs from the expected size.
 func (j *Journal) Append(typ, step string, attempt int64, payload map[string]any) (Record, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if j.corrupt != "" {
 		return Record{}, fmt.Errorf("%w: %s", ErrCorrupt, j.corrupt)
 	}

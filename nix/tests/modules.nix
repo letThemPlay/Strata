@@ -717,6 +717,24 @@ let
           )).config.strata.gitops.settings;
       in
       s.autoApply == "safe" && s.keepDeployments == 50;
+    "gitops: host builds are configured only with the daemon attestation (5b-7)" =
+      let
+        h = attested.config.strata.gitops.settings.hostBuild;
+        n = attested.config.nix.package.out;
+      in
+      !(gconf ? hostBuild)
+      &&
+        h == {
+          nixClient = "${n}/bin/nix";
+          nixPackage = "${n}";
+          systemctl = "${attested.config.systemd.package}/bin/systemctl";
+        }
+      # The controller's sandbox is the same with host builds configured.
+      && attested.config.systemd.services.strata-controller.serviceConfig.ProtectProc == "invisible"
+      &&
+        attested.config.systemd.services.strata-controller.serviceConfig.SystemCallFilter
+        == gsvc.serviceConfig.SystemCallFilter
+      && attested.config.systemd.services.strata-controller.serviceConfig.CapabilityBoundingSet == "";
     "gitops: the agent knows the controller" =
       lib.hasInfix "--controller-user strata-controller" gitops.config.systemd.services.strata-agent.serviceConfig.ExecStart
       && !(lib.hasInfix "--controller-user"

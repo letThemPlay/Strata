@@ -1237,6 +1237,374 @@ Authorised 2026-12-01 as a narrow corrective increment on the uncommitted 5b-6 w
 Decisions A and B are implemented as decided; N50 is verified and hardened. Gate matrix: addendum §18 (X6, S4, RS). 5b-6 is complete at unit and VM level for its scope. Remaining items belong to 5b-7 (RS4, the no-op path, resolution) or need hardware (power loss, P1, P5).
 
 
+## Increment 15: stage 5b-7 (controller integration: target identity, build workflow, no-op, resolution, recover-root, API and CLI)
+
+Authorised 2026-12-01 from the committed checkpoint `c2adc1e` (clean
+tree). Production API enablement stays 5b-8; nothing of 5b-8 was started.
+No host activation, profile or generation switching, reboot or workload
+change.
+
+### Decisions (2026-12-01, recorded in the addendum)
+
+1. **API enablement follows §13.1/§20.** The handlers, orchestration and
+   CLI are complete; the routes are registered only in builds made with
+   the test-only `faultinject` tag (`internal/controller/buildapi_on.go`),
+   so unit and VM tests exercise the real handlers. Production builds
+   serve none of them (404); the CLI then says host builds aren't enabled.
+2. **Target epoch and generation: persisted epoch and counter** (addendum
+   §3).
+3. **No-op: SUCCEEDED `already-present` with a registered output root**
+   of a distinct kind (`output`), its own §11.5.1-style settlement, and
+   the `NOOP` commit point (addendum §11.8). RS5 and §11.5.2 rule 7 are
+   unchanged: a `kind: build` intent is still never settled by startup
+   recovery.
+
+### Safety of the distinct output-root kind (checked before coding)
+
+§11.5.1's settlement is safe for an input root because only the
+registration client (§5.3) can have created its link, and registration
+can't build (K5). RS5 keeps a `kind: build` intent unresolved because its
+link is created by the *realisation* client, whose outcome only
+realisation evidence decides. The no-op output root is created only by the
+registration client, at `<gcroots>/builds/<id>`, in a build that has no
+realisation step. So §11.5.1 applies to it unchanged, with two guards:
+the intent must name the build's own build link and registered output,
+and the journal must have no realisation record (`GATE` or a `kind: build`
+intent). Otherwise it stays unresolved. Temporary-link cleanup in the
+shared builds directory touches only `<id>.tmp-<pid>-<n>` names of this
+build's own intent whose target is its path (§11.7 rules).
+
+### Interpretations for review
+
+| # | Topic | Interpretation |
+|---|---|---|
+| N53 | Attestation around root registration | Before every registration (live, startup re-registration, recover-root): the accepted attestation's daemon invocation and the verified client must be the plan's (live) or stable (recovery). After V and the automatic entry and before `ROOT_CREATED`: the same check again. A change after leaves the intent **unresolved**: no `ROOT_CREATED` from the earlier evidence, nothing removed, and §11.5.1 settles it at the next startup. This is stricter than §10.5's list of checkpoints; it adds no new mechanism (the N19 reader). |
+| N54 | Final check split | No Nix operation may run under `targetMu` (§2.1). So the final check re-verifies the Nix context and every frontier root first, then under `targetMu` compares the target and evaluation and journals `FINAL_CHECK` (and `BUILDING`). A daemon or client change in between is refused by realisation's preconditions before `GATE`, now with the §13.1 codes (`refused-configuration`, `refused-nix-version`) and still as `ErrPrecondition`; for the no-op, by the registration check (N53). |
+| N55 | Refusals end the build FAILED | A refusal after admission ends the build `STATE FAILED` and `TERMINAL {state: FAILED, outcome: <refusal code>, refusal: true, reason}`, then releases every created root. The refusal code is not a `Classify` outcome (§13.1). Other failures before `BUILDING` end with `interrupted-before-build`; a shutdown writes nothing (startup recovery settles it), including a realisation precondition that fails because of the shutdown (corrected in Increment 16). Only a build without `GATE` is ever ended this way. |
+| N56 | Vanished frontier path | A frontier path found invalid immediately before its registration is skipped (nothing written), and the re-plan picks it up (§5.4 step 4, §5.5 test list). Coverage still requires a root for every path of the final frontier. |
+| N57 | Ordering and IDs | Build IDs have one-second resolution; history, "current" and retention order builds by their `ADMITTED` time (nanoseconds), then by ID. |
+| N58 | recover-root order and journaling | §11.6 condition 7's unresolved-intent check is evaluated first, so that RS4's reply names the intent (such an intent exists only in a FAILED build, §11.5.2 rule 5). Each refused attempt is journaled `ROOT_RECOVERY_REFUSED` (record only; roots and classification unchanged). |
+| N59 | Journal concurrency | `buildjournal.Journal` now has its own mutex (the §12.2 `jmu`, a leaf), so status reads and appends by the build's goroutine are safe; the orchestrator keeps one handle per build and never reopens a live journal (`Open` would treat a half-written tail as torn). |
+| N60 | Admission needs an evaluation (decided: kept, Increment 16) | `registration.json` is written once at admission and must carry the output path (§12.1, §3), so a create request needs a successful evaluation of the current target by the verified planning client (N48). Without one: 409 `refused-target-state` ("evaluate it first"). The build doesn't start an evaluation itself. |
+
+### What was built
+
+- **Target identity** (`internal/controller/target.go`): the epoch and generation, `targetMu` around fetch and head publication, pin and unpin, durable state writes, `TargetSnapshot`, and `FinalCheck` (atomic under `targetMu`, with the §3 `LastApplied` re-verification, at most 3 times). Fail-closed states: D4, a malformed epoch, an inconsistent target, a generation that can't be persisted (then the head isn't published).
+- **Orchestrator** (`internal/buildctl`): admission (D10) and creation under one lock; `registration.json` with the full §3 identity, requester UID, controller invocation and Strata version; the §5.4 workflow; the no-op path; resolve; recover-root with §11.6 conditions 1–7; retention (3 most recent SUCCEEDED); `record.json` materialised from the journal and regenerated at startup if it differs; startup recovery (5b-6 realisation recovery, committed no-op completion, root recovery, then retention) before the API is served. If startup recovery fails, host builds are disabled for the process (fail closed); the workload pipeline continues.
+- **Roots** (`internal/hostroots`): the `output` kind, `RegisterInputChecked` / `RegisterOutputRoot` with N53, `RecoverRoot` and its startup settlement, startup re-registration (§11.5 row 2) for roots of every kind with N53, and the release of a FAILED build's output root.
+- **Resolution** (`internal/hostexec/resolve.go`): §9.3 with Path A or B1–B6, T2/T3/T4 under the exclusive gate (bounded by D9's 600 s), T5, `resolution/1.json`, `RESOLUTION`, then the release. `RESOLVE_REFUSED` on anything not established. Idempotent; an interrupted release is completed by the next resolve or by startup recovery. A `journal-corrupt` build can't be resolved (§21 item 9).
+- **API and CLI** (`internal/controller/buildroutes.go`, `internal/hostcli/builds.go`): the §13.2 endpoints and §13.3 commands, exit codes 0/1/2/3, the "not enabled" message.
+- **Wiring** (`internal/controller/buildwire.go`, `run.go`; NixOS module): the controller configuration's `hostBuild` section (Nix client, Nix package, systemctl), written only with `strata.gitops.nixAttestation.enable`. The controller unit's sandbox is unchanged (module test).
+
+### Tests
+
+(Results: see "Verification" below.)
+
+- `controller`: `TestTargetEpochAndGeneration`, `TestTargetStateFailsClosed` (D4, lost state, malformed or inconsistent state, persistence failure), `TestFinalCheck` (head moved, pinned, epoch differs, `LastApplied` re-verified), `TestFinalCheckRace` (race detector), `TestBuildSourceAdapter`, `TestHostBuildRoutesDisabled` (production: 404); test build: `TestHostBuildRoutes`, `TestHostBuildRoutesAuthorization` (403).
+- `buildctl`: `TestBuildSequence`, `TestNoop` (no `GATE`, client, stream, evidence or build-root intent; a repeated request), `TestNoopRefusals`, `TestFreshnessAtEveryBoundary` (11 cases: target, daemon and client changes at every stage), `TestPlanningRefusals` (dry-run mismatch, malformed, empty, non-zero exit; registration failure; a lost root; re-plan; endless re-plan; no evaluation; `expect`), `TestRealizePrecondition`, `TestAdmission` (busy, refused-orphan-build, refused resolution, restart, not-uncertain, resolution reopens, serialised operations), `TestJournalCorruptBlocks`, `TestCrashRecovery`, `TestCrashAtCommitPoints`, `TestRecoverRootManager` (including RS4 in its natural state, retention), `TestRecordRegeneratedAtStartup`, `TestListAndStatus`.
+- `hostroots`: `TestOutputRootLivePath`, `TestRegistrationAttestation`, `TestOutputRootRecovery` (absent, own link, collected, foreign, regular file, temporary link, realisation records, another path, FAILED release), `TestRecoverRoot` (both kinds; missing link, missing entry, collected, foreign, attestation change, interrupted ×2), `TestCreatedBuildRootReregistered`. `TestRS5BuildIntentPreserved` unchanged.
+- `hostexec`: `TestResolve` (not established, established, T4 held, attestation unavailable, T5 unknown, not UNCERTAIN, Path B with B5 ambiguous and clean, reboot alone, journal-corrupt, interrupted release).
+- `hostcli`: `TestBuildCommands`.
+- Module: "gitops: host builds are configured only with the daemon attestation (5b-7)".
+- VM `nixos-host-build` (new).
+
+### Verification (2026-12-01)
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c make fmt-check lint test test-race` (after `go clean -testcache`) | 0 | executed: 62 package runs (including the `faultinject` runs of `controller` and `buildctl`), none cached; lint 0 issues |
+| `nixos-host-build`, targeted (4 runs while developing) | runs 1–3 failed (harness: the test flake has no workload IR; a restarted controller needs a sync and evaluation; then a real defect, below), run 4 **0** | executed; run 4 test script 57.34 s |
+| `make nix-check`, run 1 | **2** | executed `nixos-host-build` (PASS, again), agent, host, host-plan, incus, nix-attest, nic-names, install-ext4 (PASS); **`nixos-host-exec` FAILED** in its 5b-6 subtest "unexpected build activity" (below); the remaining 7 VM builds were stopped by that failure |
+| `nixos-host-exec`, targeted rerun | 0 | executed (67.14 s); the subtest passed (`FAILED policy-violation`, missing list differs from B) |
+| `make vm-test` | 0 | executed 7: gitops, host-roots, lock-observation, networks, storage, vms, installer; the others from the store |
+| `make nix-check`, run 2 | 0 | "all checks passed!"; every VM test from the store (none executed in this run) |
+
+**Defects found by the VM test and fixed:** (1) the 202 summary was read
+after the workflow had started (now PENDING by construction); (2) admission
+(D10) was decided after the target, so an UNCERTAIN build could be reported
+as `refused-target-state` (D10 is now decided first and again atomically
+with creation); (3) recover-root's §11.6 condition 3 used the current
+target, unavailable after a restart until the next synchronization (it now
+uses the controller's configured node and repository); (4) the build order
+used one-second IDs (now `ADMITTED` time). Each has a unit regression test.
+
+**Intermittent 5b-6 VM failure (not explained).** In `make nix-check` run 1
+(16 VM tests concurrently), `nixos-host-exec`'s scenario in which root
+deletes a rooted input (`nix-store --delete --ignore-liveness`, outside the
+threat model) while the client is held at the gate ended SUCCEEDED `built`:
+the deletion reported success, yet the client's stream showed only the
+approved derivation built and the monitor was complete, so Nix evidently
+found the input valid when it ran. The classification matches what the
+stream shows (no unapproved build was observed); the subtest's premise
+(Nix rebuilds the deleted input) didn't hold in that run. The run's full log
+was not retained (`nix-check` doesn't print build logs), so the cause is not
+established. The same subtest passed in the isolated rerun and in every
+5b-6 run. 5b-7 changed no code on that path (realisation, gate, monitor).
+It is recorded as an open flaky-test item, not as a pass.
+*Resolved in Increment 16:* a race in the test-only fault injection (the
+`pause` action), not in realisation; the subtest now asserts its premise.
+
+**Not covered by VM tests (unit only):** a target change in the middle of a
+running workflow (the VM test covers the generation moving between builds
+and a stale admission), the 11 freshness boundaries, journal corruption,
+the reboot case of AD, and production 404 (`TestHostBuildRoutesDisabled`;
+the VM runs the test build).
+
+### Status
+
+5b-7 is implemented and verified at unit and VM level, within the scope
+above. Production API enablement, S1–S8 merge tests, P1 and P5 are 5b-8;
+physical power-loss validation is pending hardware. RS4 is PASS (unit + VM).
+Open: N53–N60 for review; the intermittent `nixos-host-exec` result above
+(both reviewed in Increment 16).
+
+## Increment 16: 5b-7 review (protected-input investigation; N53–N60)
+
+Authorised 2026-12-01 as a review and verification increment on the
+uncommitted 5b-7 tree (baseline `c2adc1e`). No commit; nothing of 5b-8.
+
+**Repository state at the start:** branch `m3/host-build`, HEAD `c2adc1e`;
+22 modified tracked files and 22 intent-to-add files, nothing staged, no
+untracked files. (Increment 15's final report said 18 and 26: a miscount
+of the same set of paths, not a different state.)
+
+### The protected-input result (Increment 15) — root cause
+
+**Test.** `nixos-host-exec`, subtest "unexpected build activity: an
+unapproved derivation is detected, never SUCCEEDED" (5b-6). The approved
+build set is {`top`}; `top` depends on `dep`, whose output is a rooted
+frontier input. The probe (`tools/execprobe`, running as the controller
+unit) is held with `STRATA_FAULTPOINT=gate-after-record` and
+`STRATA_FAULTPOINT_ACTION=pause`, i.e. after the durable `GATE` and before
+the gate's release. Root then deletes `dep`'s output with `nix-store
+--delete --ignore-liveness` (a store path, deleted through Nix's GC; outside
+the threat model) and continues the probe. Intended property: Nix must then
+also build `dep`, the monitor sees an unapproved derivation (missing list ≠
+B), the client is killed and the build is never SUCCEEDED. The original
+pass condition was only the final classification (not `""`, not SUCCEEDED)
+plus the evidence's violation and kill reason; the premise (the input is
+gone, the client not yet released) was never checked.
+
+**What the failed run showed.** Only the tail of the `make nix-check` log
+was retained (the stored build log was overwritten by the passing rerun of
+the same derivation): `SUCCEEDED built` (row 5). Row 5 requires a complete
+monitor, no violation, and a missing list exactly equal to B, so Nix's
+own missing-list computation found `dep` valid when the client started.
+`nix-store --delete` exits 0 only if the path is dead ([C] Nix 2.35.6
+`src/libstore/gc.cc`: otherwise "Cannot delete path … since it is still
+alive"), and daemon workers re-exec per connection (no stale path-info
+cache, [C] `src/nix/unix/daemon.cc`). The two observations were
+irreconcilable unless the client had run *before* the deletion.
+
+**Instrumentation (read-only, kept in the test).** Before and after the
+deletion and after realisation: guest uptime, `dep`'s validity and inode,
+the probe's and the gate process's state and executable, referrers, roots,
+the input-root links; the deletion's output; the journal, `monitor.log`
+and the daemon journal afterwards. The premise is now asserted (below).
+
+**Reproduction matrix** (sandboxed `nix build` of the check with a nonce
+attribute, so every run executed; logs kept under the review's work
+directory):
+
+| Runs | Load | Result |
+|---|---|---|
+| interactive driver, 1 | none | not usable: outside the sandbox the VM sees the whole host store; Nix's "deleting unused links" exhausted virtiofsd's file descriptors and broke the VM's own Nix in the preceding subtest (environment artefact, not the anomaly) |
+| `iso1`–`iso3` | alone, sequential | 3/3 PASS: `dep` valid → invalid and absent; FAILED `policy-violation`, missing list {top, dep} ≠ B |
+| `L1x1`–`L1x6` | concurrently with each other and 10 other VM tests | 4 PASS; **2 failed the new premise check**: at the deletion the gate process was already a zombie and the daemon had accepted a connection from it (L1x3: daemon log 160.05 s guest time, before the test saw the probe stopped) |
+| `L2x1`–`L2x6` (+2 `nixos-host-build`, 8 others) | concurrent, after the fix | 6/6 PASS, gate held (`S`, probe binary) at every deletion; host-build 2/2 PASS |
+| `L3x1`–`L3x8` (+2 `nixos-host-build`, 6 others) | concurrent, after the fix | 8/8 PASS, gate held at every deletion; host-build 2/2 PASS; the 6 others PASS |
+
+**Root cause: a race in the test-only fault injection.** The `pause`
+action was `kill(getpid(), SIGSTOP)` and return. A process-directed signal
+is delivered to a thread that wants it — usually the thread-group leader —
+which then starts the group stop; until that reaches the calling thread,
+the caller keeps running. In the probe the code after the fault point is
+`proc.Release()`: the client was released and ran with `dep` still valid,
+built only `top`, and exited, all before the probe actually stopped. The
+test then deleted an input nothing needed any more and continued the probe,
+which read the complete stream: SUCCEEDED `built` was the true outcome of
+what ran. Host experiment (`kill(self, SIGSTOP)` followed by a pipe write,
+the parent checking the pipe once the child is stopped): 0/500 when the
+caller is on the leader thread (idle and under CPU contention); **478/500**
+when the caller is on another thread while the leader sleeps.
+
+Classification: **test harness race** (the fault-injection mechanism, plus a
+test that did not assert its premise). Not an implementation defect: `GATE`
+was durable before the release, the gate released Nix only on the byte,
+the monitor and the classifier reported exactly what Nix did, and no
+approved-set, monitor, T4, root or classification rule is involved or
+changed.
+
+**Corrections.**
+
+- `internal/faultpoint` (`faultinject` builds only): `pause` registers for
+  `SIGCONT` before stopping and returns only after it arrives, so nothing
+  after the fault point runs until the test continues the process.
+  Regression test `TestPauseIsExact` (helper process; the fault point hit
+  from a non-leader thread while the leader sleeps): fails on its first
+  trial against the old code, passes 500/500 (and 150/150 with `-race`)
+  with the fix; 20 trials in `make test`/`test-race` (both now include
+  `./internal/faultpoint/`). Note: merely registering a `SIGCONT` handler
+  changes the timing enough that an incomplete mutant passed; the test was
+  checked against the exact old code.
+- `nixos-host-exec`: the subtest asserts its premise before continuing the
+  probe: the gate process is alive, sleeping and still the probe binary
+  (not `nix-store`); the daemon saw no connection from it; no
+  `GATE_RELEASED`; the deletion exited 0 and `dep` is invalid and absent;
+  the probe is still stopped. The intended property (unapproved build
+  detected, never SUCCEEDED) is asserted unchanged.
+- `nixos-host-build` (the only other `pause` user, the daemon restart during
+  root registration, RS4): asserts that the controller stopped exactly
+  after the first `ROOT_INTENT`, before `ROOT_CREATED`.
+- The `stop` and kill actions are unaffected: the calling goroutine blocks
+  (`select {}`) after the signal, so the code after the fault point never
+  runs.
+
+### Review corrections (each with a regression test that fails without it)
+
+1. **N52 was defined twice.** Increment 13 already defines N52 (a client
+   killed by someone else, committed in `c2adc1e`); Increment 15 reused it
+   for "admission needs an evaluation". The new entry is renumbered **N60**
+   (implementation notes and addendum §13 note); N53–N59 are unchanged.
+2. **Shutdown during realisation's preconditions (N55).** `workflow`
+   turned any `ErrPrecondition` from `Realize` into a refusal, even when the
+   precondition failed because the controller's context was cancelled
+   (the client check then reports `refused-nix-version`). Now a cancelled
+   context writes nothing, as N55 states; startup recovery ends the build
+   FAILED `interrupted-before-build` (no `GATE`).
+   `TestRealizePrecondition` (shutdown case).
+3. **No-op completion bound to the final-checked plan.** `completeNoop`
+   (live and at startup) checked the `NOOP` evidence's hash, schema,
+   validity and root, but not that it is the evidence of this build's
+   `FINAL_CHECK` plan and registered output. It now requires evidence plan
+   = `FINAL_CHECK` identity = `NOOP` plan, and evidence output =
+   registration output = `NOOP` output; otherwise nothing is completed and
+   startup recovery ends the build FAILED `interrupted-before-build`.
+   Unreachable without rewriting the journal (the hash chain), but §11.8
+   requires the committed evidence to verify. `TestCrashAtCommitPoints`
+   ("NOOP of another plan").
+
+### Refusal, root release and UNCERTAIN (§4 of the review)
+
+| Point | Finding |
+|---|---|
+| Where FAILED-by-refusal can be written | `fail` is reached only from `run` (after `replay` shows no `GATE` and no `TERMINAL`) and from `workflow` on a `Realize` `ErrPrecondition` (nothing started, nothing written). Every error `Realize` returns before `GATE` is durable leaves Nix unstarted: the preconditions write nothing; a failure of the build-root intent, of the gate's start or of the `GATE` append happens before the release byte (the gate process, if started, is aborted by closing fd 3). Those after the intent are not `ErrPrecondition`; `run` then ends the build `interrupted-before-build`, exactly as startup recovery does for "no GATE", and a durable build-root intent stays unresolved (RS5) |
+| After `GATE` | Never converted to FAILED by the orchestrator: the outcome is realisation's classification (T1–T4, §2) or, after a crash, startup recovery's (Path A/B). A client error alone is never treated as termination |
+| Root release | `fail` releases only *created* roots of kinds input, build and output; an unresolved intent (input after an N53 change; build) is never touched (RS5; RS4 names it). UNCERTAIN keeps every root until `RESOLUTION` (T5) and its release; admission reopens only after `ROOTS_RELEASED` (D10, unit + VM) |
+| Shutdown | Writes nothing (corrected above); startup recovery settles |
+| Startup recovery | Unchanged 5b-6 rules: T1 by Path A or B1–B6, never by process exit alone |
+
+### No-op lifecycle (§5)
+
+Order as implemented and as §11.8 specifies: dry-run empty and = B →
+coverage → `FINAL_CHECK {noop: true}` (no `BUILDING`) → `ROOT_INTENT {kind:
+output}` → registration (K5, guard 7, N45, V and the automatic entry, N53
+after-check) → `ROOT_CREATED` → output validity → V → N53 check →
+`noop/1.json` (durable) → `NOOP` (commit point) → `STATE` and `TERMINAL
+{SUCCEEDED, already-present, noop}` → input roots released. No
+`BuildClient`, gate, stream, `monitor.log`, evidence snapshot or build-root
+intent (unit `TestNoop`; VM no-op subtest). Startup settlement of an output
+intent requires the build's own build link and registered output, and a
+journal without `GATE` or a build intent (otherwise unresolved); ownership
+is still checked by §11.5.1's rules (absent / Strata's own link to exactly
+the path / foreign or ambiguous left untouched). Idempotent (repeated
+recovery writes nothing, `TestCrashAtCommitPoints`, `TestOutputRootRecovery`).
+Retention and `recover-root` treat the output root as a build root (§11.8;
+`TestRecoverRootManager`, VM retention subtest). RS5 unchanged
+(`TestRS5BuildIntentPreserved`).
+
+### Split final check (§6)
+
+| Race | Mechanism |
+|---|---|
+| Re-plan ↔ dry-run | The dry-run is of the final plan; its set must equal B; every F path is rooted before it (coverage) |
+| Dry-run ↔ final check | Roots re-verified (V) and the Nix context compared before `FINAL_CHECK`; the plan ID binds source, target, node, client, daemon, B, F |
+| Final check ↔ target change | The target and the evaluation are compared and `FINAL_CHECK` + `BUILDING` journaled under `targetMu`, which every target change (fetch/head, pin, unpin, with the durable generation) also takes (`TestFinalCheckRace`, `-race`). A change after `FINAL_CHECK` does not affect the checked build (§3) |
+| Final check ↔ daemon/client change | `Realize`'s preconditions re-check the plan's client and attested daemon, the frontier roots, `FINAL_CHECK` = plan and `BUILDING`, before `GATE` (`refused-nix-version` / `refused-configuration`); a daemon change after `GATE` is row 4 (`daemon-restarted`) |
+| Bypass | `Realize` refuses without `BUILDING` and a `FINAL_CHECK` for the exact plan, and never repeats realisation; only `buildctl` (and the test probe) call it |
+| Recovery | Never re-runs realisation or the no-op path; a `BUILDING` journal without `GATE` ends FAILED; a `NOOP` completes only with evidence of the final-checked plan (corrected above) |
+
+Verification: unit (`TestFreshnessAtEveryBoundary`, 11 cases;
+`TestRealizePrecondition`; `TestFinalCheck`; `TestFinalCheckRace`). VM:
+the generation moving between builds, a stale admission, and a daemon
+restart during registration; a change between `FINAL_CHECK` and `GATE` is
+unit-only.
+
+### N53–N60 review
+
+| # | Design reference | Implementation | Tests | Status |
+|---|---|---|---|---|
+| N53 attestation around registration | §5.3, §10.5 (stricter: adds checkpoints), §11.5.1 | `hostroots.register`, `RecoverRoot`, `settleIntent`; `buildctl.unchanged` | unit `TestRegistrationAttestation`, `TestFreshnessAtEveryBoundary`; VM daemon restart during registration (L2, L3 under load) | accepted and verified (unit + VM) |
+| N54 final check split | §2.1 (no Nix under `targetMu`), §3, §9.1 | `buildctl.finalCheck`, `controller.FinalCheck`, `hostexec` preconditions | unit (above) | accepted; the change between `FINAL_CHECK` and `GATE` is **unit-verified only** |
+| N55 refusals end FAILED | §13.1, §11.4, §2 (no `GATE`) | `buildctl.run`, `fail` | unit `TestPlanningRefusals`, `TestRealizePrecondition`, `TestNoopRefusals`; VM refusals | **targeted implementation correction made** (shutdown); then verified |
+| N56 vanished frontier path | §5.4 step 4, §5.5 test list | `buildctl.protect` | unit `TestPlanningRefusals` (re-plan) | accepted; **unit-verified only** |
+| N57 ordering by `ADMITTED` | §11.4 retention, §13.2 history | `buildctl.newestFirst` | unit; VM retention subtest | accepted and verified |
+| N58 recover-root order and journaling | §11.6, §11.5.2 RS4, §12.4 | `buildctl.rootEligibility`, `hostroots.RecoverRoot` | unit `TestRecoverRootManager`, `TestRecoverRoot`; VM RS4 | accepted and verified |
+| N59 journal mutex | §12.2 (`jmu`) | `buildjournal.Journal.mu` | unit with `-race` | accepted; **unit-verified only** |
+| N60 admission needs an evaluation (was N52) | §12.1 (`registration.json` once, at admission, with the §3 identity incl. `.drv` and output) and §3 (formerly "VALIDATING obtains the evaluated system …"; now "re-confirms the evaluated system and its identity") | `buildctl.current`; VALIDATING re-confirms the evaluation (`fresh`) | unit `TestPlanningRefusals` (no evaluation); VM ("evaluate it first" after a restart and a target change) | **decided (below): kept**; documentation corrected (renumbered; §3 wording; §2.2 row 2); verified unit + VM |
+
+Also reviewed, no change: the epoch and generation (unit
+`TestTargetEpochAndGeneration`, `TestTargetStateFailsClosed`; VM: epoch
+kept and generation advanced across a new commit); builds refused
+until the epoch's first sync in the process (unit; VM after restarts); D4
+fails closed with no recovery procedure (none authorised); resolve (unit
+`TestResolve`; VM UNCERTAIN → resolve → D10).
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| sandboxed `nixos-host-exec` with a nonce, alone ×3 | 0 ×3 | executed |
+| concurrent batch L1 (6 `nixos-host-exec`, 10 others), before the fix | host-exec 4×0, **2×1** (premise check); others 0 | executed |
+| concurrent batches L2, L3 after the fix (14 `nixos-host-exec`, 4 `nixos-host-build`, 14 others) | all 0 | executed |
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race'` | 0 | executed: 64 package runs (incl. the `faultinject` runs of `controller`, `buildctl`, `faultpoint`), none cached; lint 0 issues |
+| `golangci-lint run --build-tags faultinject` (`faultpoint`, `controller`, `buildctl`, `tools`) | 1 | not part of `make lint`; 2 findings in this increment's code fixed; 1 remaining, pre-existing (`faultpoint_inject.go` package-comment form, unchanged since `c2adc1e`) |
+| `nix build .#checks.x86_64-linux.nixos-host-build` | 0 | executed (11 subtests, 55.98 s) |
+| `nix build .#checks.x86_64-linux.nixos-host-exec` | 0 | executed (10 subtests, 69.60 s; gate held at the deletion; FAILED `policy-violation`) |
+| `make nix-check` | 0 | "all checks passed!"; executed 15 VM tests (agent, gitops, host, host-build, host-plan, host-roots, incus, installer, install-ext4, lock-observation, networks, nic-names, nix-attest, storage, vms); `nixos-host-exec` from the store (the same derivation as the targeted run) |
+| `make vm-test` | 0 | every VM test from the store (none executed in this run) |
+
+After these runs only documentation changed (this section, the status
+rows); no code or test changed.
+
+### Status
+
+The protected-input anomaly is explained and corrected (test harness);
+the subtest now cannot pass without its premise. Three review corrections
+were made, each with a regression test. No accepted contract changed.
+N60 decided (below). Still pending: RS3 beyond unit level, physical power
+loss, P1, P5, S1–S8 and production API enablement (5b-8). VM results are
+not hardware validation.
+
+### N60 decision (2026-12-01)
+
+**Kept: admission requires an existing evaluation; creating a build never
+starts one.** A build request needs a successful evaluation of the current
+target by the verified client (N48), matching its commit, node and
+evaluation target; otherwise it is refused (`refused-target-state` if
+there is none, `stale` if it is of another target) and nothing is written.
+Admission records the evaluated system's identity, including the `.drv`
+and output paths, in `registration.json` (§12.1, unchanged). VALIDATING
+re-confirms the evaluated system and its identity against the controller's
+current recorded evaluation and runs no Nix; a missing or changed
+evaluation ends the build FAILED with that refusal before planning. After
+a controller restart the target must be synchronized and evaluated again
+in the new process before another build is admitted (PR 5a results are
+in memory).
+
+*Rationale:* §12.1 writes the exact build identity, output path included,
+once at admission, so the evaluation must exist then; evaluation and build
+remain separate, observable operations (CLAUDE.md §6.1.1), and a create
+request never hides a long-running evaluation.
+
+*Documentation corrected (no code, test or behaviour change):* addendum §3
+("VALIDATING obtains the evaluated system …" → re-confirms the evaluated
+system and its identity, with the contract above); §2.2 row 2's caller
+column, which listed VALIDATING as a caller of the system evaluation; §22.
+The implementation already behaved this way (`buildctl.current`,
+`buildctl.fresh`, `Controller.PlanningEvaluation`, which only reads the
+recorded result).
+
 ## Status (all increments)
 
 **Completed (evidence above):**
@@ -1251,7 +1619,7 @@ Decisions A and B are implemented as decided; N50 is verified and hardened. Gate
 | Item | What is missing | Blocks |
 |---|---|---|
 | K5 | **Accepted 2026-11-29** (spike PASS, VM; verification document §17). Contract in addendum §5.3 guard 3; implemented in `hostroots` (Increment 8), and the registration policy is explicit in `nixexec` (Increment 11); refusals tested in `TestRegistrationK5Contract` | — |
-| K6 | Design accepted. **Implementation partially verified** (Increments 8–10): RC1–RC8 PASS (unit + VM, RC2/RC3 also in-unit); RS1, RS2, RS5 PASS (unit + VM), RS3 unit only, **RS4 PARTIAL** (5b-7); TL1–TL6 PASS (unit + VM); N39, N44 regressions PASS; **N45 implemented and verified (unit + VM hard stop)**; physical power loss PENDING | 5b-4 (remaining parts), 5b-7 (RS4), hardware (power loss) |
+| K6 | Design accepted. **Implementation partially verified** (Increments 8–10): RC1–RC8 PASS (unit + VM, RC2/RC3 also in-unit); RS1, RS2, RS5 PASS (unit + VM), RS3 unit only, **RS4 PASS** (unit + VM, Increment 15); TL1–TL6 PASS (unit + VM); N39, N44 regressions PASS; **N45 implemented and verified (unit + VM hard stop)**; physical power loss PENDING | hardware (power loss); RS3 VM |
 | K7 | **Accepted 2026-11-29** (spike PASS, VM; §17). Fixture tests in 5b-3; P1 outstanding | — (5b-3 prerequisite met) |
 | N47 | Bounded-output defect (Increment 11): fixed, regression tests | — |
 | N24 | Done (Increment 8): `nix store info` through `nixexec` (guard 6, fixed environment, shared gate); the nix-attest VM test covers it | — |
@@ -1262,4 +1630,5 @@ Decisions A and B are implemented as decided; N50 is verified and hardened. Gate
 | 5b-3 | unit level **accepted**; controller-sandbox `statx` and L1–L4 VM PASS; N34 accepted; N35 accepted (6.18.64 x86_64 only); N36 accepted at its demonstrated level (Increment 7); N37 deferred; L5 and ambiguous `mountinfo` fixture-only (VM PENDING); arm64 runtime PENDING; P1 PENDING; not integrated into build execution | — |
 | 5b-4 | **Implemented** (Increments 8–12): `nixexec` rows 1–8 with explicit operation policies, `BuildClient` mode (row 9 not offered), evaluation migrated with provenance (N48), source test G; journal; root lifecycle and recovery; planner, closure metadata and dry-run, N46 refusals (unit + VM, `nixos-host-plan`). N46, N48, N49 resolved; N47 fixed. Not connected to a build workflow (5b-6/5b-7) | — |
 | 5b-6 | **Implemented (Increments 13–14):** start gate, row 9 under `BuildClient`, monitor, T1 (Path A, Path B with B5), T2/T3, window, evidence commit, startup recovery (unit + VM `nixos-host-exec`). Decided in Increment 14: RS5 kept (build-root intents without `ROOT_CREATED` stay unresolved), empty build sets refused before the gate (N51, T4 unchanged), N50 verified and hardened | 5b-7 (no-op path, RS4, resolution); hardware (power loss) |
-| 5b-7, 5b-8 | not started | — |
+| 5b-7 | **Implemented (Increment 15):** target epoch and generation, the §5.4 workflow with N53, the no-op path (output root, `NOOP`), resolution, recover-root (RS4 PASS), retention, `record.json`, startup recovery, API handlers and CLI (routes only in test builds), unit + VM `nixos-host-build`. **Reviewed (Increment 16):** the intermittent `nixos-host-exec` result explained (test-only fault-injection race, corrected); three review corrections; N53–N60 reviewed; N60 decided (kept; documentation only) | 5b-8 (API enablement, S1–S8, P1, P5); hardware (power loss) |
+| 5b-8 | not started | — |

@@ -45,6 +45,11 @@ type Manager struct {
 	// UID is the controller's UID: the owner of every Strata link.
 	UID int
 	Nix Nix
+	// Attest returns the daemon invocation of the currently accepted
+	// attestation (§10.5). Startup recovery's re-registrations and
+	// recover-root require it unchanged around their registration (N53);
+	// nil: no check (tests of earlier stages; production sets it).
+	Attest func() (string, error)
 
 	// beforeRemove is a test hook between a temporary link's inspection
 	// and its removal (nil in production).
@@ -58,6 +63,13 @@ type Manager struct {
 const (
 	KindInput = "input"
 	KindBuild = "build"
+	// KindOutput is the no-op build's output root (5b-7, N51 decision):
+	// `<gcroots>/builds/<id>` → the build's registered output, created by
+	// the §5.3 registration mechanism (never by realization) after the
+	// final check of a plan with an empty build set. It has its own
+	// interrupted-intent settlement (§11.8); a KindBuild intent is never
+	// settled by startup recovery (§11.5.2 rule 7, RS5).
+	KindOutput = "output"
 )
 
 // Failure and observation reasons.
@@ -107,6 +119,25 @@ func buildID(j *buildjournal.Journal) (string, error) {
 // ROOT_FAILED journaled. A refusal is returned as an error wrapping
 // ErrRefused; nothing is ever created for an invalid path.
 func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, path string) error {
+	return m.RegisterInputChecked(ctx, j, path, nil)
+}
+
+// ErrUnresolved marks a registration whose intent was left unresolved (no
+// ROOT_CREATED, no ROOT_FAILED, the link kept): a durability failure (N45)
+// or a check failing after verification. Startup recovery settles it
+// (§11.5.1); nothing assumes the path is protected.
+var ErrUnresolved = errors.New("registration intent left unresolved")
+
+// RegisterInputChecked is RegisterInput with a provenance check (5b-7,
+// N53: the daemon attestation and the verified Nix client around root
+// registration). check runs before the intent (a failure refuses with
+// nothing written) and again after V and the automatic entry, immediately
+// before ROOT_CREATED. A failure of the second call leaves the intent
+// unresolved (ErrUnresolved, wrapping check's error): the registration may
+// have been answered by another daemon instance than the one the build is
+// bound to, so ROOT_CREATED is never written from the earlier evidence,
+// and nothing is removed (the root may exist). nil check: no check.
+func (m *Manager) RegisterInputChecked(ctx context.Context, j *buildjournal.Journal, path string, check func() error) error {
 	id, err := buildID(j)
 	if err != nil {
 		return err
@@ -114,9 +145,22 @@ func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, pa
 	if !nixexec.ValidStorePath(path) { // guard 1
 		return fmt.Errorf("%w: %q is not a valid store path", ErrRefused, path)
 	}
-	link := m.InputLink(id, path)
+	return m.register(ctx, j, KindInput, m.InputLink(id, path), path, check)
+}
+
+// register is the §5.3 registration of link → path for one kind: guards 2
+// and 7 and check before any journal record; ROOT_INTENT; the exact
+// registration command (guard 6 in nixexec); the K5 stream contract (guard
+// 3); exit 0 (guard 4); N45; V and the automatic entry (guard 5); check;
+// then ROOT_CREATED.
+func (m *Manager) register(ctx context.Context, j *buildjournal.Journal, kind, link, path string, check func() error) error {
 	if r := m.replay(j); r.links[link] != nil && r.links[link].Intent && !r.links[link].settled() {
 		return fmt.Errorf("%w: an earlier registration of %s is unresolved", ErrRefused, link)
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return fmt.Errorf("%w: before registration: %w", ErrRefused, err)
+		}
 	}
 	valid, err := m.Nix.CheckValidity(ctx, path) // guard 2
 	if err != nil {
@@ -125,10 +169,10 @@ func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, pa
 	if !valid {
 		return fmt.Errorf("%w: %s is not valid", ErrRefused, path)
 	}
-	if err := m.precheck(id, link, path); err != nil { // guard 7
+	if err := m.precheckLink(link, path); err != nil { // guard 7
 		return err
 	}
-	if err := appendRec(j, "ROOT_INTENT", "root", map[string]any{"kind": KindInput, "link": link, "path": path}); err != nil {
+	if err := appendRec(j, "ROOT_INTENT", "root", map[string]any{"kind": kind, "link": link, "path": path}); err != nil {
 		return err
 	}
 	faultpoint.Hit("root-after-intent")
@@ -136,11 +180,17 @@ func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, pa
 		if keep {
 			// N45: not known durable; the intent stays unresolved and the
 			// link stays for recovery to re-verify. No ROOT_CREATED.
-			return fmt.Errorf("%w: %s; intent left unresolved for recovery", ErrRefused, reason)
+			return fmt.Errorf("%w: %w: %s; intent left unresolved for recovery", ErrRefused, ErrUnresolved, reason)
 		}
-		return m.fail(j, id, link, path, reason)
+		return m.failLink(j, link, path, reason)
 	}
 	faultpoint.Hit("root-after-verify")
+	if check != nil {
+		if err := check(); err != nil {
+			return fmt.Errorf("%w: %w: after registration: %w", ErrRefused, ErrUnresolved, err)
+		}
+	}
+	faultpoint.Hit("root-after-check")
 	if err := appendRec(j, "ROOT_CREATED", "root", map[string]any{"link": link, "path": path, "recovered": false}); err != nil {
 		return err
 	}
@@ -148,8 +198,24 @@ func (m *Manager) RegisterInput(ctx context.Context, j *buildjournal.Journal, pa
 }
 
 // precheck is guard 7: Lk absent, or a symlink (ours) to exactly path.
-func (m *Manager) precheck(id, link, path string) error {
-	d, ok, err := m.openInputDirMaybe(id)
+func (m *Manager) precheck(_, link, path string) error { return m.precheckLink(link, path) }
+
+// openLinkDirMaybe opens the controller-owned directory of link (below
+// StateDir, no link followed); absent → (dir{}, false, nil).
+func (m *Manager) openLinkDirMaybe(link string) (dir, bool, error) {
+	d, err := openChain(m.StateDir, m.UID, relComponents(m.StateDir, filepath.Dir(link))...)
+	if errors.Is(err, syscall.ENOENT) {
+		return dir{}, false, nil
+	}
+	if err != nil {
+		return dir{}, false, err
+	}
+	return d, true, nil
+}
+
+// precheckLink is guard 7 for any of Strata's links.
+func (m *Manager) precheckLink(link, path string) error {
+	d, ok, err := m.openLinkDirMaybe(link)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
@@ -261,10 +327,10 @@ func splitLines(b []byte) ([][]byte, bool) {
 	return out, complete
 }
 
-// fail removes Strata's own link (only a controller-owned symlink to
-// exactly path, in this build's directory) and journals ROOT_FAILED.
-func (m *Manager) fail(j *buildjournal.Journal, id, link, path, reason string) error {
-	if err := m.removeOwnLink(id, link, path); err != nil {
+// failLink removes Strata's own link (only a controller-owned symlink to
+// exactly path, in the link's own directory) and journals ROOT_FAILED.
+func (m *Manager) failLink(j *buildjournal.Journal, link, path, reason string) error {
+	if err := m.removeOwnLinkAt(link, path); err != nil {
 		return fmt.Errorf("%w: %s; the link could not be removed: %w", ErrRefused, reason, err)
 	}
 	faultpoint.Hit("root-after-unlink")
@@ -277,8 +343,12 @@ func (m *Manager) fail(j *buildjournal.Journal, id, link, path, reason string) e
 // errNotOurs: the entry at a link isn't Strata's own link to the path.
 var errNotOurs = errors.New("entry is not Strata's own link to the recorded path")
 
-func (m *Manager) removeOwnLink(id, link, path string) error {
-	d, ok, err := m.openInputDirMaybe(id)
+func (m *Manager) removeOwnLink(_, link, path string) error { return m.removeOwnLinkAt(link, path) }
+
+// removeOwnLinkAt removes link only if it is Strata's own link to exactly
+// path, in its controller-owned directory; absent counts as removed.
+func (m *Manager) removeOwnLinkAt(link, path string) error {
+	d, ok, err := m.openLinkDirMaybe(link)
 	if err != nil || !ok {
 		return err
 	}
@@ -563,7 +633,7 @@ func (m *Manager) CleanupTemporary(j *buildjournal.Journal) (Cleanup, error) {
 				}
 				continue
 			}
-			base, path, matched := attribute(name, bases)
+			path, matched := attribute(name, bases)
 			switch {
 			case bases[name] != "":
 				continue // a logical link: not a cleanup matter
@@ -575,7 +645,6 @@ func (m *Manager) CleanupTemporary(j *buildjournal.Journal) (Cleanup, error) {
 				}
 				continue
 			}
-			_ = base
 			if m.removeTemporary(d, name, path) {
 				c.Removed = append(c.Removed, name)
 				faultpoint.Hit("cleanup-after-first-remove")
@@ -597,26 +666,26 @@ func (m *Manager) CleanupTemporary(j *buildjournal.Journal) (Cleanup, error) {
 }
 
 // attribute matches name against `<base>.tmp-<pid>-<n>` for a known base.
-func attribute(name string, bases map[string]string) (string, string, bool) {
+func attribute(name string, bases map[string]string) (string, bool) {
 	i := strings.LastIndex(name, ".tmp-")
 	if i <= 0 {
-		return "", "", false
+		return "", false
 	}
 	base, suffix := name[:i], name[i:]
 	path, ok := bases[base]
 	if !ok {
-		return "", "", false
+		return "", false
 	}
 	m := tmpSuffix.FindStringSubmatch(suffix)
 	if m == nil {
-		return "", "", false
+		return "", false
 	}
 	pid, err1 := strconv.ParseUint(m[1], 10, 64)
 	n, err2 := strconv.ParseUint(m[2], 10, 64)
 	if err1 != nil || err2 != nil || pid == 0 || pid >= pidMaxLimit || n > randMax {
-		return "", "", false
+		return "", false
 	}
-	return base, path, true
+	return path, true
 }
 
 // looksTemporary: a name with a ".tmp" component that wasn't attributed;

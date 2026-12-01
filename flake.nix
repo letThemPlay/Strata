@@ -285,6 +285,7 @@
           nixos-host-roots = import ./nix/tests/nixos/host-roots.nix { inherit self pkgs; };
           nixos-host-plan = import ./nix/tests/nixos/host-plan.nix { inherit self pkgs; };
           nixos-host-exec = import ./nix/tests/nixos/host-exec.nix { inherit self pkgs; };
+          nixos-host-build = import ./nix/tests/nixos/host-build.nix { inherit self pkgs; };
           nixos-nic-names = import ./nix/tests/nixos/nic-names.nix { inherit self pkgs; };
 
           # The reference host builds for every supported system.

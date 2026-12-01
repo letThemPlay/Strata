@@ -85,7 +85,13 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.Controller.HostStatus())
+		hc := s.Controller.HostStatus()
+		if hostBuildAPI && s.Controller.Builds != nil {
+			st := s.Controller.Builds.Status()
+			hc.Build = &BuildStatus{Current: st.Current, LastSucceeded: st.LastSucceeded}
+			hc.BuildAdmission = &st.Admission
+		}
+		writeJSON(w, http.StatusOK, hc)
 	})
 	mux.HandleFunc("POST /api/v1/nodes/{node}/configuration/evaluate", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Controller.CheckNode(r.PathValue("node")); err != nil {
@@ -96,6 +102,9 @@ func (s *Server) Handler() http.Handler {
 		ev, err := s.Controller.EvaluateHost(uid) //nolint:contextcheck // The evaluation outlives the request.
 		respond(w, http.StatusAccepted, ev, err)
 	})
+	if hostBuildAPI && s.Controller.Builds != nil {
+		s.buildRoutes(mux)
+	}
 	return s.authorize(mux)
 }
 

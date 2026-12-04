@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/letthemplay/Strata/internal/buildjournal"
@@ -71,7 +72,7 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 	if base == nil {
 		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
 	}
-	if err := m.accept(base, ctx); err != nil {
+	if err := m.accept(base, ctx, &m.resolves); err != nil {
 		m.opMu.Unlock()
 		return hostexec.Resolution{}, err
 	}
@@ -121,15 +122,17 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 	}
 }
 
-// accept is the linearisation point between accepting a resolve and the
-// controller's shutdown. Under acceptMu, either shutdown won (Shutdown set
-// closing, or the controller's context has ended) and nothing is
-// registered, or the operation is registered in resolves before acceptMu
-// is released. Shutdown sets closing under acceptMu and only then waits
-// for resolves, so it waits for every resolve accepted before its
+// accept is the linearisation point between accepting an operation (a
+// resolve, D6; a build's creation, Increment 22) and the controller's
+// shutdown. Under acceptMu, either shutdown won (Shutdown set closing, or
+// the controller's context has ended) and nothing is registered, or the
+// operation is registered in wg (resolves or running) before acceptMu is
+// released. Shutdown sets closing under acceptMu and only then waits for
+// both groups, so it waits for every operation accepted before its
 // transition, and none is accepted after it. acceptMu is held only for
-// these checks, never during an operation.
-func (m *Manager) accept(base, req context.Context) error {
+// these checks, never during an operation; Create holds m.mu around it
+// (lock order m.mu → acceptMu; Shutdown never takes m.mu).
+func (m *Manager) accept(base, req context.Context, wg *sync.WaitGroup) error {
 	m.acceptMu.Lock()
 	defer m.acceptMu.Unlock()
 	switch {
@@ -138,7 +141,7 @@ func (m *Manager) accept(base, req context.Context) error {
 	case req.Err() != nil:
 		return ErrNotAccepted
 	}
-	m.resolves.Add(1)
+	wg.Add(1)
 	if m.inAccept != nil {
 		m.inAccept()
 	}
@@ -147,9 +150,10 @@ func (m *Manager) accept(base, req context.Context) error {
 
 // Shutdown is the controller's shutdown of host builds, after its context
 // was cancelled: from its transition (closing, under acceptMu) no resolve
-// is accepted; it then waits for every accepted resolve (interrupted by the
-// cancelled context, or completing with complete evidence) and every
-// running build.
+// and no build is accepted; it then waits for every accepted resolve
+// (interrupted by the cancelled context, or completing with complete
+// evidence) and every accepted build (stopped at its next stage boundary,
+// or classified after the start gate; Increment 22).
 func (m *Manager) Shutdown() {
 	m.acceptMu.Lock()
 	m.closing = true

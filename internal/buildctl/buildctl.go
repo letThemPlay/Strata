@@ -156,8 +156,9 @@ type Manager struct {
 
 	// inAccept, afterAccept and afterClose, if set (tests), run inside
 	// accept after the registration (acceptMu held), after an accepted
-	// resolve's acceptance (before it starts) and in Shutdown after its
-	// transition.
+	// resolve's or build creation's acceptance (before it starts; for a
+	// build, before its journal exists, m.mu held) and in Shutdown after
+	// its transition.
 	inAccept, afterAccept, afterClose func()
 }
 
@@ -394,6 +395,25 @@ func (m *Manager) Create(ctx context.Context, uid int64, expect *Expect) (Summar
 	if err := m.admitLocked(); err != nil {
 		return Summary{}, err
 	}
+	// The linearisation point with the controller's shutdown (Increment
+	// 22): registered in running here, before anything durable, or refused
+	// (unavailable, not-accepted) with nothing written.
+	base := m.base //nolint:contextcheck // a build runs in the controller's context, never the request's
+	if base == nil {
+		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
+	}
+	if err := m.accept(base, ctx, &m.running); err != nil {
+		return Summary{}, err
+	}
+	started := false
+	defer func() {
+		if !started {
+			m.running.Done() // accepted, but the build couldn't be created: nothing runs
+		}
+	}()
+	if m.afterAccept != nil {
+		m.afterAccept()
+	}
 	now := m.now().UTC()
 	id, err := newID(now)
 	if err != nil {
@@ -425,11 +445,9 @@ func (m *Manager) Create(ctx context.Context, uid int64, expect *Expect) (Summar
 	m.journals[id] = j
 	m.materialize(j)
 	s, _ := m.summary(j) // PENDING: before the workflow starts
-	base := m.base       //nolint:contextcheck // a build runs in the controller's context, never the request's
-	if base == nil {
-		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
-	}
-	m.running.Add(1)
+	// Accepted: the build exists and runs in the controller's context; the
+	// request's client may already be gone (the build continues).
+	started = true
 	go m.run(base, j, t, ev, end)
 	return s, nil
 }
@@ -444,6 +462,7 @@ func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev
 	defer m.running.Done()
 	defer end()
 	defer m.materialize(j)
+	m.at("run-start")
 	err := m.workflow(ctx, j, t, ev)
 	if err == nil {
 		return
@@ -547,8 +566,23 @@ func (m *Manager) unchanged(ctx context.Context, want hostbuild.NixContext) func
 	}
 }
 
+// stage is checked at every stage boundary of the workflow before the
+// start gate (Increment 22): once the controller's context ended (its
+// shutdown), the build stops before its next stage and nothing more is
+// written; startup recovery settles it (FAILED interrupted-before-build).
+// A Nix command already running fails on the cancelled context as well.
+func stage(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("stopped by the controller's shutdown: %w", err)
+	}
+	return nil
+}
+
 // workflow is §5.4 for one build.
 func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Target, ev Evaluation) error {
+	if err := stage(ctx); err != nil {
+		return err
+	}
 	// VALIDATING: the target and the evaluation are still the admitted ones.
 	if err := m.state(j, hostbuild.StatePending, hostbuild.StateValidating); err != nil {
 		return err
@@ -558,6 +592,9 @@ func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Targe
 		return err
 	}
 	// PLANNING.
+	if err := stage(ctx); err != nil {
+		return err
+	}
 	if err := m.state(j, hostbuild.StateValidating, hostbuild.StatePlanning); err != nil {
 		return err
 	}
@@ -575,6 +612,9 @@ func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Targe
 		maxReplans = defaultMaxReplans
 	}
 	for i := 0; ; i++ {
+		if err := stage(ctx); err != nil {
+			return err
+		}
 		if err := m.protect(ctx, j, plan); err != nil {
 			return err
 		}
@@ -595,6 +635,9 @@ func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Targe
 		plan = next
 	}
 	// Dry-run (§5.5): its build set must equal B.
+	if err := stage(ctx); err != nil {
+		return err
+	}
 	report, err := m.Planner.DryRun(ctx, plan, ident)
 	if err != nil {
 		return err //nolint:wrapcheck // a refusal
@@ -606,11 +649,18 @@ func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Targe
 	}
 	// Final check.
 	noop := len(plan.BuildSet) == 0
+	if err := stage(ctx); err != nil {
+		return err
+	}
 	if err := m.finalCheck(ctx, j, t, ev, plan, noop); err != nil {
 		return err
 	}
 	m.materialize(j)
 	m.at("after-final-check")
+	// The last boundary: after it, the no-op commit or the start gate.
+	if err := stage(ctx); err != nil {
+		return err
+	}
 	if noop {
 		return m.noop(ctx, j, plan)
 	}

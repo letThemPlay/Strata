@@ -74,14 +74,17 @@ func buildError(err error) (int, string) {
 	case errors.As(err, &r) && r.Code == "invalid":
 		return 400, r.Code
 	case errors.As(err, &r) && (r.Code == buildctl.CodeInterrupted || r.Code == buildctl.CodeUnavailable):
-		// A controller shutdown (D6): interrupted (RESOLVE_INTERRUPTED,
-		// nothing established) or not accepted. Retry after the restart.
+		// A controller shutdown (D6; build creation, Increment 22):
+		// interrupted (RESOLVE_INTERRUPTED, nothing established) or not
+		// accepted (nothing started or written). Retry after the restart.
 		return 503, r.Code
 	case errors.Is(err, buildctl.ErrDetached):
 		// The request ended before its resolve did (client disconnect):
 		// the resolve continues; this reply is for the audit line.
 		return 503, "detached"
 	case errors.Is(err, buildctl.ErrNotAccepted):
+		// The request had ended before its acceptance (a resolve or a
+		// build's creation): nothing was started or written.
 		return 503, "not-accepted"
 	case errors.As(err, &r):
 		return 409, r.Code

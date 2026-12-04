@@ -99,7 +99,13 @@ anything, and it doesn't touch the system profile or the boot loader.**
    After a controller restart, synchronize and evaluate again.
 2. `strata host build` is accepted (`PENDING`) and runs in the
    controller; `--wait` follows it to its end: its outcome, then the
-   release of the GC roots it no longer needs (below).
+   release of the GC roots it no longer needs (below). Once accepted, it
+   continues if you interrupt the command or lose the connection. While
+   the controller is shutting down, a build request is refused
+   (`unavailable`, exit 1) and creates nothing. If the controller stops
+   before an accepted build starts building, the build stops there and
+   ends `FAILED` (`interrupted-before-build`) when the controller starts
+   again; nothing was built.
 3. One build runs at a time. Before anything is built, the inputs are
    protected by GC roots, the plan is checked (dry-run, final check of the
    target and the Nix client and daemon), and any problem refuses the
@@ -252,9 +258,9 @@ On the controller's socket (`/run/strata/controller.sock`):
 | `GET /api/v1/nodes` | `[{"id": "<node>"}]` |
 | `GET /api/v1/nodes/{node}/configuration` | The status: target, latest evaluation, desired system, observed systems, `configurationDrift`, `bootState` |
 | `POST /api/v1/nodes/{node}/configuration/evaluate` | `202` with the evaluation (running); `409` while one runs; `404` for another node |
-| `POST /api/v1/nodes/{node}/builds` (with `hostBuild.enable`) | `202` with the build summary (`PENDING`); `409` with the refusal code (`busy`, `refused-orphan-build`, `refused-target-state`, `stale`, …) |
+| `POST /api/v1/nodes/{node}/builds` (with `hostBuild.enable`) | `202` with the build summary (`PENDING`); `409` with the refusal code (`busy`, `refused-orphan-build`, `refused-target-state`, `stale`, …); `503 unavailable` while the controller shuts down (nothing created; retry after it restarts) |
 | `GET /api/v1/nodes/{node}/builds[?limit=N&before=ID]`, `GET …/builds/{id}` | Build summaries, newest first; one build's record |
-| `POST …/builds/{id}/resolve`, `POST …/builds/{id}/recover-root` | See [building](#building); `409` with the reason when not possible; resolve: `503 interrupted` when a controller shutdown interrupted it (resolve again) |
+| `POST …/builds/{id}/resolve`, `POST …/builds/{id}/recover-root` | See [building](#building); `409` with the reason when not possible; resolve: `503 interrupted` when a controller shutdown interrupted it (resolve again), `503 unavailable` while it shuts down (nothing started) |
 
 The build routes and fields follow the
 [design addendum §13](../architecture/host-build-design-addendum.md#13-api-and-cli-i6).

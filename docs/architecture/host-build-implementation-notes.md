@@ -2595,6 +2595,170 @@ nix-daemon socket), and stays recommended.
 signature verification, and offline evaluation, unchanged. Only this table
 changed after the runs.
 
+## Increment 22: build-creation shutdown linearisation
+
+Baseline: `3aceb7d` (the 5b-8a commit), clean tree. 5b-8b and 5b-8c not
+started.
+
+### The race (current code)
+
+`Manager.Create` decides D10 under `m.mu`, creates the journal
+(registration, `ADMITTED`), publishes it, and only then registers the
+workflow with `m.running.Add(1)` and starts it in the controller's
+context. `Shutdown` (D6) sets `closing` under `acceptMu`, then waits for
+`resolves` and `running`. Nothing orders a build's creation against that
+transition, so:
+
+1. A request arriving after the shutdown began still creates a durable
+   build (`ADMITTED`), which then starts in a cancelled context.
+2. Its `running.Add(1)` may happen after `Shutdown`'s `running.Wait()`
+   returned, or concurrently with it while the counter is zero (outside the
+   `sync.WaitGroup` contract): the workflow escapes shutdown tracking and
+   the process may exit while it runs.
+3. A client disconnect is not distinguished before and after the build
+   exists.
+
+Durably this was already fail closed: a build without `TERMINAL` blocks
+admission (D10, in progress) until startup recovery ends it `FAILED
+interrupted-before-build` (no `GATE`) or leaves it to classification
+(`GATE`); no root is released before `TERMINAL`. The defect is in-process:
+an accepted operation could be untracked, and a refused one (after the
+shutdown) could leave state.
+
+### Design
+
+**Linearisation point.** The same as a resolve's (D6): `accept`, under
+`acceptMu`, generalised to register in a given wait group (`resolves` for
+a resolve, `running` for a build). `Create` calls it while holding `m.mu`,
+immediately after the second D10 decision and before anything durable is
+written. Under `acceptMu` either:
+
+- **shutdown won** (`closing` set, or the controller's context ended): the
+  request is refused `unavailable` (503); nothing is registered or written,
+  no journal directory exists, no Nix command ran for it after the target
+  check; or
+- **creation won**: `running.Add(1)` happens before `acceptMu` is released.
+  `Shutdown` sets `closing` under `acceptMu` and only then waits, so its
+  `running.Wait()` counts this build; no `Add` can follow its transition.
+
+A request whose own context had already ended (client gone) is refused
+`not-accepted` (503) at the same point, with nothing written.
+
+Lock order: `m.mu` → `acceptMu` (`Create`); `Shutdown` takes `acceptMu`
+alone and never `m.mu`; a resolve's `accept` holds no other lock. No
+cycle. `acceptMu` is held only for the checks and the registration, never
+during I/O or Nix.
+
+**After acceptance.** The registration is undone (`running.Done`) only if
+creating the journal or `ADMITTED` fails, before the build exists (the
+request gets the error; nothing runs). Otherwise the build is created and
+its workflow started in the controller's context, never the request's: a
+client disconnect after acceptance changes nothing (the 202 reply may be
+lost; `strata host history` shows the build). An accepted request always
+returns the PENDING summary, even if its client left.
+
+**What shutdown waits for.** Every registered workflow until its `run`
+returns. A workflow observes the cancelled controller context at every
+stage boundary (explicit checks, below), so it stops before its next
+stage, writing nothing more (N55's rule, now checked explicitly instead of
+relying on a Nix command failing on a cancelled context):
+
+| Shutdown during | Live | After restart (startup recovery) |
+|---|---|---|
+| between acceptance and the journal | the journal and `ADMITTED` are still written (accepted), then the workflow stops at once | `FAILED interrupted-before-build`; admission reopens |
+| `PENDING`, validating, planning, dry-run, final check | stops at the next boundary; a Nix command in progress (plan, dry-run, root registration) fails on the cancelled context | as above; an unresolved input-root intent is settled by root recovery first; input roots released only after `TERMINAL` |
+| protected-input registration | the registration's own intent rules (unchanged) | root recovery settles the intent (RS1–RS4); RS5 unchanged for build-root intents |
+| after `FINAL_CHECK`, before the start gate | stops before realization: no build root intent, no `GATE`, no Nix build | `FAILED interrupted-before-build` (no `GATE`) |
+| a committed no-op (`NOOP`) | unchanged (the no-op completes or recovery completes it) | unchanged |
+| after the start gate (`GATE`) | unchanged: hostexec kills the client (`shutdown`), then T1–T5 classify (SUCCEEDED, FAILED or UNCERTAIN) | unchanged (classification; `GATE` without `CLIENT_EXIT` stays for Path B) |
+| `TERMINAL` and root release | not interrupted by the context (journal writes, `Release`); a crash there: startup recovery (Increment 19) | unchanged |
+
+Shutdown therefore returns only when every accepted build is at one of
+these documented boundaries. Admission stays blocked (in progress) for a
+build stopped before `TERMINAL` until startup recovery settles it; neither
+shutdown nor recovery reopens it earlier. No terminal state is added.
+
+**Hard kill.** Unchanged: whatever is journaled is recovered as above. A
+kill after acceptance and before the journal directory exists leaves
+nothing (no reply was sent: the reply follows `ADMITTED`). A kill after the
+directory and registration are written but before `ADMITTED` leaves a
+registration-only journal: it keeps admission busy until startup
+recovery, which ends it `FAILED interrupted-before-build`
+(`TestCreateKilledBeforeAdmitted`).
+
+**Target checks.** Unchanged and outside the boundary: `current` (the
+target, its evaluation by the verified client, `expect`) is decided before
+acceptance; the identity (epoch, generation, commit, drvPath) is bound in
+the registration; `VALIDATING` (`fresh`) and the final check re-verify it.
+A stale `expect` is refused before acceptance (nothing registered).
+
+**Not covered.** `recover-root` remains a synchronous operation in the
+request's context (its own intent and recovery rules, §11.6); it isn't
+tracked by `Shutdown`. Unchanged by this increment.
+
+### What changed
+
+- `buildctl.accept(base, req, wg)`: the D6 linearisation point now takes
+  the wait group to register in (`resolves` for a resolve, `running` for a
+  build). One mechanism, the same rules.
+- `Manager.Create`: calls `accept` under `m.mu` after the second D10
+  decision and before the journal; the registration is undone if the
+  build can't be created; `running.Add` no longer happens at the end.
+  `afterAccept` (test hook) now also runs for a creation.
+- `Manager.workflow`: `stage(ctx)` checks before VALIDATING, PLANNING, each
+  protect round, the dry-run, the final check, and after it (before the
+  no-op commit or the start gate). `run` has the test point `run-start`.
+- `controller.buildError`: comments only (503 `unavailable` and
+  `not-accepted` already covered creation's refusals).
+- No API field, journal record, state, refusal code or exit code is new;
+  `POST builds` can now return `503 unavailable`/`not-accepted` (a
+  shutdown in progress), documented in §13.2 and the administration guide.
+  The CLI exits 1 for them (a failed request; nothing created).
+
+### Tests
+
+`internal/buildctl/create_shutdown_test.go` (forced orders, no sleeps;
+every test checks the journal and side effects, not only the error):
+
+| Test | Proves |
+|---|---|
+| `TestCreateShutdownWins` (3 cases: transition only; context ended and transition; context ended first) | refused `unavailable`; no registration (`inAccept` not run), no build directory, no journal, no root registration, dry-run or realization; `Shutdown` returns at once; admission open |
+| `TestCreateAcceptanceWins` | registered, then the transition (forced inside `afterAccept`): the build is still created; `Shutdown` is still waiting while its workflow is held at `run-start` (it would return early if untracked); the journal at shutdown is exactly `[ADMITTED]`; no Nix work; admission busy until recovery; after restart `FAILED interrupted-before-build`, settled, admission open |
+| `TestCreateShutdownAtStages` (7 cases: validating, planning, protected-input registration, dry-run, final check, after the final check, a no-op after the final check) | stops at the next boundary: no `TERMINAL`, `NOOP`, `GATE` or release live; no realization; admission busy; after restart `FAILED interrupted-before-build`, releases only after `TERMINAL`, no `GATE`, settled, admission open |
+| `TestCreateShutdownAfterGate` (2 cases) | classified UNCERTAIN after the gate: one `TERMINAL` (realization's), no release, `withheld`, admission blocked, also after restart; killed before classification: buildctl writes nothing, `GATE_RELEASED` is the last record, admission busy; recovery infers nothing from the absent process |
+| `TestCreateClientDisconnect` (2 cases) | before acceptance: `not-accepted`, no side effect; after acceptance (the request cancelled inside `afterAccept`): `PENDING` returned, the build runs to SUCCEEDED, settled |
+| `TestCreateStaleBeforeAcceptance` | a stale `expect` is refused before the boundary: nothing registered or written (moving targets after acceptance: `TestTargetChanges`, unchanged, at every point) |
+| `TestCreateFailsAfterAcceptance` | the build directory can't be created after acceptance: the error is returned, the registration undone (`Shutdown` returns), nothing runs |
+| `TestCreateKilledBeforeAdmitted` | a registration-only journal (a kill before `ADMITTED`) is settled at restart: `FAILED interrupted-before-build`, admission open |
+| `TestCreateAcceptanceShutdownRace` (50 rounds × 3 creations, `-race`) | each creation is refused (`unavailable`, or `busy` by D10) with no directory, or accepted with its workflow ended when `Shutdown` returns; directories = accepted builds; after restart every one settled, admission open. Half the rounds start the shutdown at the first registration, so both orders occur (one run: 63 unavailable, 58 busy, 29 accepted); the test fails if either order never happened |
+| `controller.TestBuildErrorShutdown` | 503 `unavailable`, `interrupted`, `not-accepted` (also wrapped), `detached`; 409 `busy`; 400; 500 |
+
+Mutations (each applied alone, then the file restored and compared):
+
+| Mutant | Killed by |
+|---|---|
+| M1: `running.Add` without `accept` (no boundary) | `TestCreateShutdownWins`, `TestCreateClientDisconnect`, `TestCreateAcceptanceShutdownRace` |
+| M2: `accept` ignores `closing` and the controller's context | `TestCreateShutdownWins`, `TestCreateAcceptanceShutdownRace` |
+| M3: `stage` never stops | `TestCreateAcceptanceWins`, `TestCreateShutdownAtStages` |
+| M4: `Shutdown` doesn't wait for builds | `TestCreateAcceptanceWins`, `TestCreateShutdownAfterGate`, `TestCreateAcceptanceShutdownRace` |
+| M5: the last boundary (before the gate) removed | `TestCreateShutdownAtStages` |
+| M6: the registration not undone when creation fails | `TestCreateFailsAfterAcceptance` |
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| focused: `go test -race -run TestCreate ./internal/buildctl/`; the six mutants | 0; all killed | executed |
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed against the final sources: 66 package runs, none cached; lint 0 issues. (The first run failed lint: staticcheck QF1002 in the new test, a tagged switch; corrected, and every check below rerun) |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed: its check phase ran every new test (29 package runs, no failure; the stress test: 72 unavailable, 52 busy, 26 accepted) |
+| `make nix-check-novm` | 0 | executed |
+| `make vm-test` (the full suite) | 0 | executed: all 17 drivers rebuilt and passed (the package changed), including `nixos-host-build` and `nixos-host-build-prod` (creation, workflow, crashes and recovery with the real controller) and `nixos-eval-isolation` (its search took 110 s under the suite's load) |
+
+No VM test forces the create-versus-shutdown order: a real controller
+can't be held between acceptance and its journal from outside; the unit
+tests force both orders against the real `buildctl` with fakes for Nix and
+the controller. Only this table changed after the runs.
+
 ## Status (all increments)
 
 **Completed (evidence above):**
@@ -2623,6 +2787,7 @@ changed after the runs.
 | 5b-7 | **Implemented (Increment 15):** target epoch and generation, the §5.4 workflow with N53, the no-op path (output root, `NOOP`), resolution, recover-root (RS4 PASS), retention, `record.json`, startup recovery, API handlers and CLI (routes only in test builds), unit + VM `nixos-host-build`. **Reviewed (Increment 16):** the intermittent `nixos-host-exec` result explained (test-only fault-injection race, corrected); three review corrections; N53–N60 reviewed; N60 decided (kept; documentation only) | 5b-8 (API enablement, S1–S8, P1, P5); hardware (power loss) |
 | 5b-8a | **Implemented (Increment 17):** runtime opt-in `strata.gitops.hostBuild.enable`, evaluator isolation (R2), production-package VM test, fault-injection capability report, fail-closed caller UID, audit fields, `expect.drvPath`; D6 designed | — |
 | 5b-8a hardening | **Implemented (Increment 20):** `--wait` requires the settlement contract (an older controller: a compatibility error), `--timeout`; root-release failure diagnostics and guidance; unit (mutation-checked) | merge (5b-8b, 5b-8c) |
+| 5b-8a creation/shutdown | **Implemented (Increment 22):** build creation linearised with the controller's shutdown (the D6 point), stage-boundary stops before the start gate; unit (mutation-checked, `-race`) | merge (5b-8b, 5b-8c) |
 | 5b-8a pre-commit | **Done (Increment 21):** exit-code documentation corrected; evaluator credential isolation verified at runtime (VM, synthetic token, positive and negative controls); no sandbox change | merge (5b-8b, 5b-8c); dedicated evaluator user recommended |
 | 5b-8a follow-up | **Implemented (Increment 19):** completion contract: SUCCEEDED is the outcome, `rootRelease` the release after it, `--wait` until settled; unit (mutation-checked) + VM (full suite) | merge (5b-8b, 5b-8c) |
 | 5b-8a-D6 | **Implemented (Increment 18):** controller-owned resolve (client disconnect doesn't cancel it), `RESOLVE_INTERRUPTED` on shutdown, fresh-attempt retry with attempt numbers and numbered evidence files (fixes a pre-existing retry liveness defect); unit (mutation-checked) + VM | merge (5b-8b, 5b-8c) |

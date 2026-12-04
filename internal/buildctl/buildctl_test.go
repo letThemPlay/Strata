@@ -263,6 +263,11 @@ type fakeExec struct {
 	err       error
 	establish bool
 	onRealize func() // called on entry (tests: a shutdown at this point)
+	// afterGate, if set, runs after GATE and GATE_RELEASED with the
+	// operation's context (tests: a shutdown after the start gate); an
+	// error ends the realization there (the client killed, nothing
+	// classified yet), nil lets it classify as state.
+	afterGate func(ctx context.Context) error
 	// beforeRelease, if set, runs where hostexec releases a finished
 	// build's roots: after TERMINAL and STATE, before Release (tests: a
 	// pause, or a crash with runtime.Goexit).
@@ -277,7 +282,7 @@ func (x *fakeExec) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 	x.mu.Lock()
 	x.realized++
 	x.plan = plan
-	state, err, hook := x.state, x.err, x.onRealize
+	state, err, hook, afterGate := x.state, x.err, x.onRealize, x.afterGate
 	x.mu.Unlock()
 	if hook != nil {
 		hook()
@@ -313,6 +318,11 @@ func (x *fakeExec) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 	} {
 		if _, err := j.Append(r.t, "realization", 0, r.p); err != nil {
 			return hostbuild.Classification{}, err
+		}
+		if r.t == "GATE_RELEASED" && afterGate != nil {
+			if err := afterGate(ctx); err != nil {
+				return hostbuild.Classification{}, err
+			}
 		}
 	}
 	if state != hostbuild.StateUncertain {

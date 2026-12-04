@@ -632,6 +632,25 @@ and kept for unresolved UNCERTAIN builds (§11.4). The monitor only detects
 execution after a builder starts; input protection is what prevents an
 unapproved execution caused by a disappearing input.
 
+**Creation and shutdown (Increment 22).** A build's creation is
+linearised with the controller's shutdown at the same point as a resolve's
+(§9.3, D6): after the target checks and the second D10 decision, and
+before anything durable is written, the request is either refused
+(`503 unavailable`: the shutdown came first; `503 not-accepted`: its client
+had already gone), with nothing registered, written or run, or accepted
+and registered with the shutdown's tracking. An accepted build is then
+created (registration, `ADMITTED`) and runs in the controller's context:
+its client leaving changes nothing. Before the start gate the workflow
+checks the controller's context at every step boundary (before
+VALIDATING, PLANNING, each protect round, the dry-run, the final check,
+and after it): once shutting down it stops there and writes nothing more;
+startup recovery ends it `FAILED interrupted-before-build`, releasing its
+roots after `TERMINAL`. After the start gate, realization's shutdown rule
+(the client killed, T1–T5 classification) is unchanged. Shutdown waits
+for every accepted build to reach one of these points; until recovery the
+build keeps admission busy. Crash boundaries: implementation notes,
+Increment 22.
+
 ### 5.5 Realisation and dry-run commands
 
 **Build (exact):**
@@ -2326,7 +2345,7 @@ executable is never reused.
 
 | Endpoint | Request | Response | Codes | Mutates | Idempotency and concurrency |
 |---|---|---|---|---|---|
-| `POST /api/v1/nodes/{node}/builds` (create and start) | `{}` or `{"expect": {"commit": "<40 hex>", "drvPath": "<store path>"}}` | 202 build summary `{id, state: "PENDING", resolved, node, commit, tree, flakeLock, outPath, createdAt, roots, settled: false}` (the same flat summary as the list; corrected 2026-12-02, D4) | 202; 400; 403; 404; 409 `busy` (`buildId` of the build in progress), `refused-orphan-build` (ID and reason of the blocking build: any unresolved UNCERTAIN build, whatever its T1–T4 status, or a `journal-corrupt` build; §9.4), `stale` (`expect` differs from the current target); 500 | yes: creates a build | not idempotent by key; a repeated request while one runs gets 409 `busy` with its ID; one build at a time; admission per §9.4 (D10) |
+| `POST /api/v1/nodes/{node}/builds` (create and start) | `{}` or `{"expect": {"commit": "<40 hex>", "drvPath": "<store path>"}}` | 202 build summary `{id, state: "PENDING", resolved, node, commit, tree, flakeLock, outPath, createdAt, roots, settled: false}` (the same flat summary as the list; corrected 2026-12-02, D4) | 202; 400; 403; 404; 409 `busy` (`buildId` of the build in progress), `refused-orphan-build` (ID and reason of the blocking build: any unresolved UNCERTAIN build, whatever its T1–T4 status, or a `journal-corrupt` build; §9.4), `stale` (`expect` differs from the current target); 503 `unavailable` (the controller is shutting down) or `not-accepted` (the request had ended): nothing created (§5.4, Increment 22); 500 | yes: creates a build | not idempotent by key; a repeated request while one runs gets 409 `busy` with its ID; one build at a time; admission per §9.4 (D10) |
 | `GET /api/v1/nodes/{node}/builds?limit=N&before=<id>` (list) | query only; `limit` 1–100 (default 20) | 200 `{builds: [summary], next: id | null}`, newest first; summary = `{id, state, outcome, resolved, commit, outPath, createdAt, completedAt, roots, rootRelease, settled}` (`rootRelease`, §12.5, absent before the terminal state; `settled`, §12.5; all derived from one journal snapshot) | 200; 400; 403; 404 | no (no Nix operation, no root change) | read-only |
 | `GET /api/v1/nodes/{node}/builds/{id}` (retrieve) | — | 200 full record: identity, states and times, plan summary (B size, frontier size), dry-run result, monitor status, T1–T5 and SC1–SC10 results, classification, evidence summary and hash, roots and their last verification, resolution, `lastResolve {outcome: resolved | refused | interrupted, attempt, seq, at, uid, reason, stage, observations}` (the latest resolve attempt that ended with a record; 5b-8a-D6), `journalHead` | 200; 400; 403; 404 | no | read-only |
 | `GET /api/v1/nodes/{node}/configuration` (current status; existing PR 5a resource) | — | adds `build {current: summary | null, lastSucceeded: summary | null}` and `buildAdmission {state: "open" | "busy" | "blocked", blockingBuild, reason}`: `busy` while a build is in progress; `blocked` while any unresolved UNCERTAIN build (whatever its T1–T4 status) or `journal-corrupt` build exists, with `reason` (`unresolved-uncertain`, `resolution-release-pending`, `journal-corrupt`); `open` otherwise (§9.4) | as existing | no | read-only |

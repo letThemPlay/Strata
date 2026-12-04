@@ -1917,6 +1917,19 @@ attempt is audited and journaled (`ROOT_RECOVERED` or
 `ROOT_RECOVERY_REFUSED`). History and show requests are read-only and never
 create, repair or remove roots.
 
+**Serialisation and lifetime (Increment 23).** Conditions 6 and 7 and the
+recreation are one check-then-act: `recover-root` holds the
+resolve/recover-root lock for the whole sequence, and retention (§11.4)
+takes the same lock for its whole pass, so a root retention released is
+never recreated, and a recovered root is released by a later retention
+(journaled after `ROOT_RECOVERED`). A recovery attempted while retention
+runs is `busy`. It is accepted at the shared acceptance point with the
+controller's shutdown (§5.4, §9.3): while shutting down `503
+unavailable`, nothing journaled; once accepted, the shutdown waits for
+it. It runs in the request's context: a client disconnect or the
+shutdown makes its Nix registration fail and it ends refused, or, if
+killed, startup recovery settles its intent (§12.4).
+
 [D] (S2, with `nix-store --realise --add-root` on outputs, the same
 `addPermRoot` path): roots survive `nix-store --gc` and
 `nix-collect-garbage -d`; re-adding reuses the automatic entry; a removed
@@ -2350,7 +2363,7 @@ executable is never reused.
 | `GET /api/v1/nodes/{node}/builds/{id}` (retrieve) | — | 200 full record: identity, states and times, plan summary (B size, frontier size), dry-run result, monitor status, T1–T5 and SC1–SC10 results, classification, evidence summary and hash, roots and their last verification, resolution, `lastResolve {outcome: resolved | refused | interrupted, attempt, seq, at, uid, reason, stage, observations}` (the latest resolve attempt that ended with a record; 5b-8a-D6), `journalHead` | 200; 400; 403; 404 | no | read-only |
 | `GET /api/v1/nodes/{node}/configuration` (current status; existing PR 5a resource) | — | adds `build {current: summary | null, lastSucceeded: summary | null}` and `buildAdmission {state: "open" | "busy" | "blocked", blockingBuild, reason}`: `busy` while a build is in progress; `blocked` while any unresolved UNCERTAIN build (whatever its T1–T4 status) or `journal-corrupt` build exists, with `reason` (`unresolved-uncertain`, `resolution-release-pending`, `journal-corrupt`); `open` otherwise (§9.4) | as existing | no | read-only |
 | `POST /api/v1/nodes/{node}/builds/{id}/resolve` | `{}` | 200 `{id, resolved: true, conclusion, rootsReleased}`; admission reopens only once the release is complete (§9.4) | 200 (also when already resolved: returns the existing resolution, no change); 400; 403; 404; 409 `not-uncertain`, `not-established` (conditions listed), `busy` (another resolve or the window holds the gate); 503 `interrupted` (controller shutdown before the evidence was complete: `RESOLVE_INTERRUPTED`, nothing established), `unavailable` (shutting down, nothing started), `detached` / `not-accepted` (the request ended after / before acceptance; audit only); 500 | yes, only on success | synchronous for the request, bounded by D9 (600 s); the resolve itself runs in the controller's context, so a client disconnect never cancels it (§9.3); idempotent once resolved; one at a time |
-| `POST /api/v1/nodes/{node}/builds/{id}/recover-root` | `{}` | 200 `{id, root: {link, path, verified}, changed}` | 200 (`changed: false` when the root is already valid); 400; 403; 404; 409 `not-eligible` (condition, §11.6), `busy`; 500 | yes, only when eligible and needed | idempotent |
+| `POST /api/v1/nodes/{node}/builds/{id}/recover-root` | `{}` | 200 `{id, root: {link, path, verified}, changed}` | 200 (`changed: false` when the root is already valid); 400; 403; 404; 409 `not-eligible` (condition, §11.6), `busy` (a resolve, another recover-root or retention runs); 503 `unavailable` (shutting down) or `not-accepted` (the request had ended): nothing journaled (Increment 23); 500 | yes, only when eligible and needed | idempotent |
 
 Build summaries and records state UNCERTAIN, FAILED and SUCCEEDED
 distinctly; an UNCERTAIN record with a valid output says "output path valid

@@ -2759,6 +2759,204 @@ can't be held between acceptance and its journal from outside; the unit
 tests force both orders against the real `buildctl` with fakes for Nix and
 the controller. Only this table changed after the runs.
 
+## Increment 23: recover-root lifecycle and retention safety
+
+Baseline: `c9ca94a` (Increment 22), clean tree. Found in the 5b-8b
+preflight, which stopped the campaign; 5b-8b resumes after this
+increment's review.
+
+### The defect (reproduced)
+
+`recover-root` checks eligibility (SUCCEEDED, within retention, build root
+created and not released), journals `RECOVERY {decision: recover-root}`,
+re-registers the link through Nix, verifies it and journals
+`ROOT_RECOVERED`, holding `opMu`. Retention releases the build and output
+roots of SUCCEEDED builds beyond the 3 most recent; it runs in a build's
+workflow after its SUCCEEDED outcome (also on the no-op path) and at the
+end of startup recovery, **without `opMu`**. The eligibility check and the
+registration are therefore a check-then-act that retention can interleave.
+
+Deterministic reproduction (real `buildctl` and `hostroots`, Nix faked,
+the order forced by a hook): three no-op builds SUCCEEDED; the oldest, X,
+loses its build-root link; `recover-root(X)` is held inside the link's
+registration, after `RECOVERY`; a fourth build SUCCEEDED and retention
+released X (`ROOTS_RELEASE_INTENT`, `ROOTS_RELEASED`); `recover-root`
+resumed, recreated the link and reported success. X's journal ended
+
+    … RECOVERY  ROOTS_RELEASE_INTENT  ROOTS_RELEASED  ROOT_RECOVERED
+
+with a live GC root (link and automatic entry) that the journal reports
+released: replay keeps a released link released (`ROOT_RECOVERED` only
+settles the recovery intent), startup recovery checks only created,
+unreleased links (step 5) and removes only temporary links (step 6), so
+nothing would ever release it, also after a restart. Root protection
+wasn't weakened (an extra root protects more), but root accounting was:
+**every root Strata creates must be journaled created and unreleased, and
+have an eventual release.**
+
+Also, `recover-root` ran in the request's context and wasn't tracked by
+`Shutdown`; only the HTTP server's 10 s drain bounded it before exit.
+
+### Design
+
+**1. Retention under `opMu`.** `retention` takes `opMu` (blocking
+`Lock`) for its whole pass: choosing the builds beyond retention, their
+root status, and each `Release`. `recover-root` already holds `opMu` for
+its whole sequence (eligibility, `RECOVERY`, registration, verification,
+`ROOT_RECOVERED` or `ROOT_RECOVERY_REFUSED`). So the two are mutually
+exclusive:
+
+- *recovery first*: retention waits; the recovered root is then released
+  by retention normally (`ROOT_RECOVERED` before `ROOTS_RELEASE_INTENT`),
+  if the build is by then beyond retention;
+- *retention first*: a recovery attempted meanwhile gets `busy` (409,
+  `opMu` is taken with `TryLock`), nothing written; after it, the build is
+  beyond retention or its root released, and eligibility refuses it
+  (`ROOT_RECOVERY_REFUSED`, conditions 6 or 7) without creating a link.
+
+A SUCCEEDED outcome journaled between recovery's eligibility check and
+its registration (no lock orders build completion) can move the build out
+of retention; the recovery then completes and the waiting retention
+releases the recovered root, journaled: accounted, with its release.
+
+**2. `recover-root` tracked by shutdown.** It registers at the shared
+acceptance point (`accept`, the D6 and Increment 22 point) in the wait
+group of `opMu` operations (renamed `ops`, formerly `resolves`), after
+`opMu` and before its eligibility check (which may journal a refusal):
+shutdown first → `503 unavailable`, nothing journaled, no Nix command;
+accepted → `Shutdown` waits for it. It keeps running in the request's
+context (unchanged, §11.6: a short synchronous operation): a client
+disconnect or the controller's shutdown (which ends the request's
+context too) makes its Nix command fail, and it ends refused
+(`ROOT_RECOVERY_REFUSED`) or, past registration, is settled by startup
+recovery; either way `Shutdown` returns only after it has returned.
+
+### Lock order
+
+The controller's host-build locks, outermost first:
+
+| Order | Lock | Held by | Held across I/O or Nix |
+|---|---|---|---|
+| 1 | `opMu` | a resolve (its goroutine, until its outcome is journaled), `recover-root` (its whole sequence), `retention` (its pass; new) | yes (journal, Nix, unlinks): it is the operation lock |
+| 2 | `nixGate` (RW; `BuildClient` slot separate) | each Nix command (shared), the resolve window (exclusive) | Nix only |
+| 3 | `m.mu` | journal map, D10 decisions, `Create`'s acceptance and journal creation | `Create`: journal creation (existing) |
+| 4 | `acceptMu` | `accept`, `Shutdown`'s transition | never |
+| 5 | per-journal `mu`, `diagMu` | one append, one read; diagnostics | one write (leaves) |
+
+`hostroots` has no lock. Every acquisition follows this order: a resolve
+and `recover-root` take `opMu` (`TryLock`), then `acceptMu` (`accept`),
+then journal leaves; Nix commands take `nixGate` inside them. `Create`
+takes `m.mu` then `acceptMu` and never `opMu`. `retention` takes `opMu`
+first, then `m.mu` (journal lookups) and journal leaves; it is called
+holding no lock (the workflow after its outcome, the no-op path after its
+commit, `Recover` before the API is served), so no goroutine waits for
+`opMu` while holding another host-build lock. `Shutdown` holds `acceptMu`
+only for its transition, then waits on the wait groups holding nothing.
+`sync.Mutex` isn't re-entrant: no `opMu` holder calls `retention` (a
+resolve releases through `Release`, `recover-root` registers; neither
+reaches `retention`).
+
+Deadlock cases checked: (a) a build's run blocked in retention on `opMu`
+while a resolve holds it, and the controller shuts down: the resolve is
+interrupted by the cancelled context, journals, releases `opMu`;
+retention completes; the run ends; `Shutdown` returns (tested). This
+combination can't arise from the API (a resolve exists only for an
+UNCERTAIN build, which blocks every new build, D10), but is safe. (b)
+`recover-root` holding `opMu` while a build completes: the build's run
+waits in retention for the recovery (seconds), then releases; `Shutdown`
+waits for both (tested). (c) `Create` during a recovery: `m.mu` and
+`acceptMu` only; no wait on `opMu` (tested by building during a held
+recovery).
+
+Cost: retention waits at most for one recovery or, never in practice,
+one resolve; no other build waits (one build at a time; admission and
+creation don't take `opMu`).
+
+### Failure boundaries
+
+| Boundary | Durable intent | Link | Retry | Startup recovery | Retention | Admission |
+|---|---|---|---|---|---|---|
+| refused before acceptance (shutdown, client gone) or `busy` | none | unchanged | yes | nothing | unaffected | unaffected |
+| eligibility refused | `ROOT_RECOVERY_REFUSED` | unchanged (none made) | yes, if eligible later | nothing | proceeds after | unaffected |
+| `RECOVERY` append fails | none | none made | yes | nothing | proceeds after | unaffected |
+| Nix registration fails or is cancelled | `RECOVERY`, then `ROOT_RECOVERY_REFUSED` | none made, or the journal's own created build root | yes | nothing | proceeds after | unaffected |
+| killed after `RECOVERY` | `RECOVERY` unsettled | maybe | after restart | step 4b: verifies → `ROOT_RECOVERED`; else `ROOT_RECOVERY_REFUSED` | at the end of recovery, under `opMu` | unaffected |
+| `ROOT_RECOVERED` append fails | `RECOVERY` unsettled | made (the journal's created build root) | after restart | step 4b: `ROOT_RECOVERED` (`settledAtStartup`) | as above | unaffected |
+
+In every row the only link that can exist is the build's own build root,
+which the journal records created and unreleased: accounted, released
+later by retention (or kept while retained). Recovery never reports
+success unless `ROOT_RECOVERED` was journaled after the link verified.
+Admission isn't affected: recover-root applies only to SUCCEEDED builds.
+
+### What changed
+
+- `buildctl.retention`: takes `opMu` (blocking) for its pass; test points
+  `retention-wait` (before the lock) and `retention-locked`.
+- `buildctl.RecoverRoot`: `accept` after `opMu`, before eligibility; the
+  registration's `Done` deferred; `afterAccept` test hook. Its `busy`
+  message names retention.
+- `Manager.resolves` renamed `ops` (resolve and recover-root);
+  `controllerCtx` shared by `Resolve` and `RecoverRoot`; `Shutdown` waits
+  for `ops` and `running` (unchanged order).
+- No journal record, state, field or code is new; `recover-root` can now
+  return `503 unavailable`/`not-accepted` (documented, §13.2) and `busy`
+  while retention runs.
+- Test support: the fake Nix client can fail on a cancelled context, as
+  the real one does (`ctxAware`).
+
+### Tests
+
+`internal/buildctl/recoverroot_test.go` (forced orders with hooks and
+channels; every test checks the journal's records, the link on disk and
+`accounted`, which fails if any link under the controller's GC-root
+directory, or any live automatic GC-root entry, is not a root its
+journal records created and unreleased):
+
+| Test | Proves |
+|---|---|
+| `TestRecoverRootRecoveryWinsRetentionWaits` | the reproduced sequence: retention waits (`retention-wait` reached, x's journal still `[RECOVERY]`); then exactly `RECOVERY, ROOT_RECOVERED, ROOTS_RELEASE_INTENT, ROOTS_RELEASED`; the link gone and journaled released; accounted, also after a restart |
+| `TestRecoverRootRetentionWins` | while retention holds `opMu`: `busy`, no record, no Nix registration; after it: refused `not-eligible`, `ROOT_RECOVERY_REFUSED` only, no link |
+| `TestRecoverRootShutdownWins` (2 cases) | `unavailable`; no record, no registration, no link; lock free; `Shutdown` returns |
+| `TestRecoverRootAcceptedShutdownWaits` | accepted, then the shutdown's transition: `Shutdown` is still waiting while the recovery is held in its registration; when it returns, x's journal ends `RECOVERY, ROOT_RECOVERED`; the root created, accounted |
+| `TestRecoverRootCancelled` (3 cases) | client gone before acceptance: `not-accepted`, nothing; after acceptance: `RECOVERY, ROOT_RECOVERY_REFUSED`, no link; controller shutdown during the registration (request context derived from the controller's): `Shutdown` returns with `RECOVERY, ROOT_RECOVERY_REFUSED` journaled, no link, accounted (also after a restart) |
+| `TestRecoverRootNixFailure` | refused and journaled, no link; a retry succeeds |
+| `TestRecoverRootJournalFailure` (2 cases) | the journal fails before `RECOVERY`: an error, no registration, no link, no recover-root intent after a restart; after the registration: an error, `[RECOVERY]` and the link (the build's own created root, accounted); a restart settles it `ROOT_RECOVERED` |
+| `TestRecoverRootKilledAfterIntent` | the operation ends after `RECOVERY` (as a kill, `runtime.Goexit`): lock and wait group released; a restart settles it `ROOT_RECOVERY_REFUSED` (4b), no link, accounted |
+| `TestRetentionResolveShutdownNoDeadlock` | lock order, case (a): retention waiting for `opMu` held by a resolve; the shutdown interrupts the resolve, retention completes, `Shutdown` returns |
+
+Existing `TestRecoverRootManager` (eligibility conditions, retention
+refusal), the D6 and Increment 22 tests pass unchanged.
+
+Mutations (each alone; `ops.go` restored and compared after each):
+
+| Mutant | Killed by |
+|---|---|
+| M1: retention without `opMu` | `TestRecoverRootRecoveryWinsRetentionWaits`, `TestRecoverRootRetentionWins` |
+| M2: recover-root without `opMu` | `TestRecoverRootRecoveryWinsRetentionWaits`, `TestRecoverRootRetentionWins`, `TestResolveClientDisconnect` |
+| M3: recover-root without the shutdown registration | `TestRecoverRootShutdownWins`, `TestRecoverRootAcceptedShutdownWaits`, `TestRecoverRootCancelled` |
+| M4: `Shutdown` doesn't wait for `ops` | `TestRecoverRootAcceptedShutdownWaits`, `TestResolveAcceptanceWinsShutdown` |
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| focused: `go test -race -run 'TestRecoverRoot|TestRetention'`; the four mutants | 0; all killed | executed |
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed against the final sources: 66 package runs, none cached; lint 0 issues. (The first run failed lint: a misspelling in a test comment and two `//nolint:contextcheck` directives made unnecessary by `controllerCtx`; corrected, and every check below rerun) |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed: 29 package runs, no failure; its check phase ran the 10 new tests |
+| `make nix-check-novm` | 0 | executed |
+| `make vm-test` (the full suite) | 0 | executed: all 17 drivers rebuilt (the package changed) and passed, including `nixos-host-build` (retention and `recover-root` with the real controller) and `nixos-host-build-prod` |
+
+Only this table changed after the runs.
+
+### Remaining
+
+- No VM test forces recover-root against retention or shutdown (a real
+  controller can't be held inside a registration from outside); unit
+  level, against the real `buildctl` and `hostroots`.
+- `recover-root` still ends (refused) when its client leaves, unlike a
+  resolve: unchanged by design (short, request-scoped; §11.6).
+
 ## Status (all increments)
 
 **Completed (evidence above):**
@@ -2787,6 +2985,7 @@ the controller. Only this table changed after the runs.
 | 5b-7 | **Implemented (Increment 15):** target epoch and generation, the §5.4 workflow with N53, the no-op path (output root, `NOOP`), resolution, recover-root (RS4 PASS), retention, `record.json`, startup recovery, API handlers and CLI (routes only in test builds), unit + VM `nixos-host-build`. **Reviewed (Increment 16):** the intermittent `nixos-host-exec` result explained (test-only fault-injection race, corrected); three review corrections; N53–N60 reviewed; N60 decided (kept; documentation only) | 5b-8 (API enablement, S1–S8, P1, P5); hardware (power loss) |
 | 5b-8a | **Implemented (Increment 17):** runtime opt-in `strata.gitops.hostBuild.enable`, evaluator isolation (R2), production-package VM test, fault-injection capability report, fail-closed caller UID, audit fields, `expect.drvPath`; D6 designed | — |
 | 5b-8a hardening | **Implemented (Increment 20):** `--wait` requires the settlement contract (an older controller: a compatibility error), `--timeout`; root-release failure diagnostics and guidance; unit (mutation-checked) | merge (5b-8b, 5b-8c) |
+| recover-root lifecycle | **Implemented (Increment 23):** retention serialised with recover-root (`opMu`), recover-root tracked by shutdown; the reproduced root-accounting defect fixed; unit (mutation-checked, `-race`) | merge (5b-8b, 5b-8c) |
 | 5b-8a creation/shutdown | **Implemented (Increment 22):** build creation linearised with the controller's shutdown (the D6 point), stage-boundary stops before the start gate; unit (mutation-checked, `-race`) | merge (5b-8b, 5b-8c) |
 | 5b-8a pre-commit | **Done (Increment 21):** exit-code documentation corrected; evaluator credential isolation verified at runtime (VM, synthetic token, positive and negative controls); no sandbox change | merge (5b-8b, 5b-8c); dedicated evaluator user recommended |
 | 5b-8a follow-up | **Implemented (Increment 19):** completion contract: SUCCEEDED is the outcome, `rootRelease` the release after it, `--wait` until settled; unit (mutation-checked) + VM (full suite) | merge (5b-8b, 5b-8c) |

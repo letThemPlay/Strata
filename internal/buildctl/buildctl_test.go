@@ -77,6 +77,9 @@ type fakeNix struct {
 	attestErr error
 	dry       *nixexec.DryRunResult // override
 	regFail   bool
+	// ctxAware: RegisterRoot fails on a cancelled context, as the real
+	// client does (killed with its context).
+	ctxAware  bool
 	registers int
 	dryRuns   int
 	// hooks run at named points (a test's injection points).
@@ -158,12 +161,16 @@ func (f *fakeNix) DryRun(context.Context, string) (nixexec.DryRunResult, error) 
 	return nixexec.DryRunResult{Output: []byte(fmt.Sprintf("these %d derivations will be built:\n  %s\n", len(b), strings.Join(b, "\n  ")))}, nil
 }
 
-func (f *fakeNix) RegisterRoot(_ context.Context, link, path string) (nixexec.Result, error) {
+func (f *fakeNix) RegisterRoot(ctx context.Context, link, path string) (nixexec.Result, error) {
 	f.hook("register")
 	f.mu.Lock()
 	f.registers++
 	fail := f.regFail || !f.valid[path]
+	aware := f.ctxAware
 	f.mu.Unlock()
+	if aware && ctx.Err() != nil {
+		return nixexec.Result{}, fmt.Errorf("nix: %w", ctx.Err())
+	}
 	if fail {
 		return nixexec.Result{Exit: 1, Stderr: []byte(k5)}, nil
 	}

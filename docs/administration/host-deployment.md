@@ -260,7 +260,7 @@ On the controller's socket (`/run/strata/controller.sock`):
 | `POST /api/v1/nodes/{node}/configuration/evaluate` | `202` with the evaluation (running); `409` while one runs; `404` for another node |
 | `POST /api/v1/nodes/{node}/builds` (with `hostBuild.enable`) | `202` with the build summary (`PENDING`); `409` with the refusal code (`busy`, `refused-orphan-build`, `refused-target-state`, `stale`, …); `503 unavailable` while the controller shuts down (nothing created; retry after it restarts) |
 | `GET /api/v1/nodes/{node}/builds[?limit=N&before=ID]`, `GET …/builds/{id}` | Build summaries, newest first; one build's record |
-| `POST …/builds/{id}/resolve`, `POST …/builds/{id}/recover-root` | See [building](#building); `409` with the reason when not possible; resolve: `503 interrupted` when a controller shutdown interrupted it (resolve again), `503 unavailable` while it shuts down (nothing started) |
+| `POST …/builds/{id}/resolve`, `POST …/builds/{id}/recover-root` | See [building](#building); `409` with the reason when not possible; resolve: `503 interrupted` when a controller shutdown interrupted it (resolve again); both: `503 unavailable` while the controller shuts down (nothing started); recover-root: `409 busy` also while older builds' roots are being released (retry) |
 
 The build routes and fields follow the
 [design addendum §13](../architecture/host-build-design-addendum.md#13-api-and-cli-i6).

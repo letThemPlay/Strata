@@ -144,11 +144,12 @@ type Manager struct {
 	base     context.Context //nolint:containedctx // builds run in the controller's context
 	running  sync.WaitGroup
 
-	// Resolve acceptance and shutdown (accept, Shutdown): acceptMu orders
-	// registering a resolve in resolves against closing.
+	// Acceptance and shutdown (accept, Shutdown): acceptMu orders
+	// registering an operation against closing. ops: accepted opMu
+	// operations (resolve, recover-root); running: accepted builds.
 	acceptMu sync.Mutex
 	closing  bool
-	resolves sync.WaitGroup
+	ops      sync.WaitGroup
 	// diagMu (a leaf) guards lives: per build, what this controller run
 	// knows beyond the journal (diag.go).
 	diagMu sync.Mutex
@@ -156,9 +157,9 @@ type Manager struct {
 
 	// inAccept, afterAccept and afterClose, if set (tests), run inside
 	// accept after the registration (acceptMu held), after an accepted
-	// resolve's or build creation's acceptance (before it starts; for a
-	// build, before its journal exists, m.mu held) and in Shutdown after
-	// its transition.
+	// resolve's, recover-root's or build creation's acceptance (before it
+	// starts; for a build, before its journal exists, m.mu held) and in
+	// Shutdown after its transition.
 	inAccept, afterAccept, afterClose func()
 }
 
@@ -221,10 +222,10 @@ func (m *Manager) at(point string) {
 
 func (m *Manager) buildsDir() string { return filepath.Join(m.Dir, "builds") }
 
-// Wait waits for accepted resolves and running builds (tests; the
-// controller's shutdown uses Shutdown).
+// Wait waits for accepted resolves and recover-roots and running builds
+// (tests; the controller's shutdown uses Shutdown).
 func (m *Manager) Wait() {
-	m.resolves.Wait()
+	m.ops.Wait()
 	m.running.Wait()
 }
 

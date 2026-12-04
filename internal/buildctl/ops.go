@@ -64,15 +64,10 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 		return hostexec.Resolution{}, err
 	}
 	if !m.opMu.TryLock() {
-		return hostexec.Resolution{}, refuse(CodeBusy, "another resolve or recover-root is running")
+		return hostexec.Resolution{}, refuse(CodeBusy, "another resolve, recover-root or retention is running")
 	}
-	m.mu.Lock()
-	base := m.base //nolint:contextcheck // the operation runs in the controller's context, never the request's (D6)
-	m.mu.Unlock()
-	if base == nil {
-		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
-	}
-	if err := m.accept(base, ctx, &m.resolves); err != nil {
+	base := m.controllerCtx(ctx) // the operation runs in the controller's context, never the request's (D6)
+	if err := m.accept(base, ctx, &m.ops); err != nil {
 		m.opMu.Unlock()
 		return hostexec.Resolution{}, err
 	}
@@ -88,7 +83,7 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 	done := make(chan outcome, 1)
 	end := m.begin(id)
 	go func() {
-		defer m.resolves.Done()
+		defer m.ops.Done()
 		res, err := m.resolve(base, j, uid)
 		if err != nil && replay(j).resolution != nil {
 			// RESOLUTION is durable, its release failed (startup
@@ -126,8 +121,8 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 // resolve, D6; a build's creation, Increment 22) and the controller's
 // shutdown. Under acceptMu, either shutdown won (Shutdown set closing, or
 // the controller's context has ended) and nothing is registered, or the
-// operation is registered in wg (resolves or running) before acceptMu is
-// released. Shutdown sets closing under acceptMu and only then waits for
+// operation is registered in wg (ops for a resolve or recover-root,
+// Increment 23; running for a build) before acceptMu is released. Shutdown sets closing under acceptMu and only then waits for
 // both groups, so it waits for every operation accepted before its
 // transition, and none is accepted after it. acceptMu is held only for
 // these checks, never during an operation; Create holds m.mu around it
@@ -148,12 +143,27 @@ func (m *Manager) accept(base, req context.Context, wg *sync.WaitGroup) error {
 	return nil
 }
 
+// controllerCtx is the controller's context (Recover's), or, without one
+// (tests), the request's without its cancellation.
+func (m *Manager) controllerCtx(req context.Context) context.Context {
+	m.mu.Lock()
+	base := m.base
+	m.mu.Unlock()
+	if base == nil {
+		return context.WithoutCancel(req)
+	}
+	return base
+}
+
 // Shutdown is the controller's shutdown of host builds, after its context
-// was cancelled: from its transition (closing, under acceptMu) no resolve
-// and no build is accepted; it then waits for every accepted resolve
-// (interrupted by the cancelled context, or completing with complete
-// evidence) and every accepted build (stopped at its next stage boundary,
-// or classified after the start gate; Increment 22).
+// was cancelled: from its transition (closing, under acceptMu) no resolve,
+// recover-root or build is accepted; it then waits for every accepted
+// resolve (interrupted by the cancelled context, or completing with
+// complete evidence), every accepted recover-root (it runs in the
+// request's context, which the shutdown ends too: its Nix command fails
+// and it ends refused, Increment 23) and every accepted build (stopped at
+// its next stage boundary, or classified after the start gate; Increment
+// 22).
 func (m *Manager) Shutdown() {
 	m.acceptMu.Lock()
 	m.closing = true
@@ -161,7 +171,7 @@ func (m *Manager) Shutdown() {
 	if m.afterClose != nil {
 		m.afterClose()
 	}
-	m.resolves.Wait()
+	m.ops.Wait()
 	m.running.Wait()
 }
 
@@ -200,10 +210,22 @@ func (m *Manager) RecoverRoot(ctx context.Context, id string, uid int64) (RootRe
 		return RootResult{}, err
 	}
 	if !m.opMu.TryLock() {
-		return RootResult{}, refuse(CodeBusy, "another resolve or recover-root is running")
+		return RootResult{}, refuse(CodeBusy, "another resolve, recover-root or retention is running")
 	}
+	// Increment 23: accepted (tracked by Shutdown) or refused with nothing
+	// written, before eligibility (which may journal a refusal). opMu is
+	// held for the whole check-then-act, as retention holds it for its
+	// pass: a released root is never recreated.
+	if err := m.accept(m.controllerCtx(ctx), ctx, &m.ops); err != nil { // the shutdown's state; the operation keeps the request's context
+		m.opMu.Unlock()
+		return RootResult{}, err
+	}
+	defer m.ops.Done()
 	defer m.opMu.Unlock()
 	defer m.materialize(j)
+	if m.afterAccept != nil {
+		m.afterAccept()
+	}
 	link, path, cond := m.rootEligibility(ctx, j)
 	if cond != "" {
 		if j.Corrupt() == "" {
@@ -380,7 +402,15 @@ func (m *Manager) retained(id string) bool {
 // retention releases the build roots of SUCCEEDED builds older than the
 // Retain most recent ones (§11.4), with ROOTS_RELEASE_INTENT and
 // ROOTS_RELEASED. Records are kept.
+//
+// Increment 23: under opMu for the whole pass (blocking), so it never
+// interleaves with recover-root's check-then-act; called holding no lock
+// (lock order: implementation notes, Increment 23).
 func (m *Manager) retention() {
+	m.at("retention-wait")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.at("retention-locked")
 	ids := m.succeeded()
 	if len(ids) <= Retain {
 		return

@@ -6,13 +6,15 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/letthemplay/Strata/internal/agent/api"
 	"github.com/letthemplay/Strata/internal/buildctl"
+	"github.com/letthemplay/Strata/internal/hostbuild"
 )
 
-// Host build routes (design addendum §13.2). Registered only where
-// hostBuildAPI is set (test builds before 5b-8). Every route goes through
+// Host build routes (design addendum §13.2). Registered only when host
+// builds are configured and recovered (server.go). Every route goes through
 // buildctl: none can start realization without the workflow's final check.
 
 // BuildErrorResponse is a host-build error: §13.1's {error, code} plus the
@@ -26,6 +28,7 @@ type BuildErrorResponse struct {
 
 func writeBuildError(w http.ResponseWriter, err error) {
 	code, kind := buildError(err)
+	auditNote(w, "code", kind)
 	resp := BuildErrorResponse{Error: err.Error(), Code: kind}
 	var r *buildctl.Refusal
 	if errors.As(err, &r) {
@@ -50,6 +53,12 @@ func decodeEmpty(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// expectDrv: an expected derivation path is omitted ("") or a store path
+// (Nix's store-path grammar, hostbuild.ValidStorePath) of a `.drv`.
+func expectDrv(p string) bool {
+	return p == "" || (hostbuild.ValidStorePath(p) && strings.HasSuffix(p, ".drv") && len(p) > len(".drv"))
+}
+
 func (s *Server) buildRoutes(mux *http.ServeMux) {
 	b := s.Controller.Builds
 	node := func(w http.ResponseWriter, r *http.Request) bool {
@@ -59,7 +68,19 @@ func (s *Server) buildRoutes(mux *http.ServeMux) {
 		}
 		return true
 	}
-	uid := func(r *http.Request) int64 { u, _ := api.CallerUID(r); return int64(u) }
+	// The caller's UID is journaled with every mutating request. The
+	// authorization middleware already refuses a caller without
+	// credentials; this fails closed as well, so no request is ever
+	// attributed to a UID it doesn't have (never 0 by default).
+	uid := func(w http.ResponseWriter, r *http.Request) (int64, bool) {
+		u, ok := api.CallerUID(r)
+		if !ok {
+			auditNote(w, "code", "forbidden")
+			writeJSON(w, http.StatusForbidden, api.ErrorResponse{Error: "caller credentials unavailable", Code: "forbidden"})
+			return 0, false
+		}
+		return int64(u), true
+	}
 	mux.HandleFunc("POST /api/v1/nodes/{node}/builds", func(w http.ResponseWriter, r *http.Request) {
 		if !node(w, r) {
 			return
@@ -73,15 +94,21 @@ func (s *Server) buildRoutes(mux *http.ServeMux) {
 			dec.DisallowUnknownFields()
 			err = dec.Decode(&req)
 		}
-		if err != nil || (req.Expect != nil && !gitID(req.Expect.Commit)) {
+		if err != nil || (req.Expect != nil && (!gitID(req.Expect.Commit) || !expectDrv(req.Expect.DrvPath))) {
+			auditNote(w, "code", "invalid")
 			writeJSON(w, http.StatusBadRequest, api.ErrorResponse{Error: "request: invalid body or expect", Code: "invalid"})
 			return
 		}
-		sum, err := b.Create(r.Context(), uid(r), req.Expect)
+		caller, ok := uid(w, r)
+		if !ok {
+			return
+		}
+		sum, err := b.Create(r.Context(), caller, req.Expect)
 		if err != nil {
 			writeBuildError(w, err)
 			return
 		}
+		auditNote(w, "build", sum.ID)
 		writeJSON(w, http.StatusAccepted, sum)
 	})
 	mux.HandleFunc("GET /api/v1/nodes/{node}/builds", func(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +150,11 @@ func (s *Server) buildRoutes(mux *http.ServeMux) {
 		if !node(w, r) || !decodeEmpty(w, r) {
 			return
 		}
-		res, err := b.Resolve(r.Context(), r.PathValue("id"), uid(r))
+		caller, ok := uid(w, r)
+		if !ok {
+			return
+		}
+		res, err := b.Resolve(r.Context(), r.PathValue("id"), caller)
 		if err != nil {
 			writeBuildError(w, err)
 			return
@@ -135,7 +166,11 @@ func (s *Server) buildRoutes(mux *http.ServeMux) {
 		if !node(w, r) || !decodeEmpty(w, r) {
 			return
 		}
-		res, err := b.RecoverRoot(r.Context(), r.PathValue("id"), uid(r))
+		caller, ok := uid(w, r)
+		if !ok {
+			return
+		}
+		res, err := b.RecoverRoot(r.Context(), r.PathValue("id"), caller)
 		if err != nil {
 			writeBuildError(w, err)
 			return

@@ -1172,6 +1172,46 @@ Startup recovery completes any release with an intent and no completion
 UNCERTAIN (resolved), never SUCCEEDED. Admission reopens only when
 `ROOTS_RELEASED` has been journaled (§9.4).
 
+**Lifetime, interruption and retry (stage 5b-8a-D6; decision D6 of the 5b-8 review, 2026-12-02).** An accepted
+resolve runs in the controller's context, never the request's, and holds
+the resolve/recover-root lock (`busy` for others) until its outcome is
+journaled and materialised:
+
+- A **client disconnect** ends only the request (`503 detached`, in the
+  audit line); the resolve continues to its outcome, which the build's
+  record shows (`resolution`, `lastResolve`) and a repeated resolve reports.
+  A request that ended before acceptance starts nothing (`not-accepted`).
+- A **controller shutdown** cancels it. The window checks the cancellation
+  before every observation (its sleep is cancellable). If the evidence is
+  not complete (before or during the window, or before T5 answered), the
+  attempt ends `RESOLVE_INTERRUPTED {uid, reason: controller-shutdown,
+  stage, observed}` → `503 interrupted`: an incomplete observation, never
+  evidence and never a refusal; no T5 after an interrupted window. Evidence
+  completed before the cancellation is complete evidence (completeness
+  decides, not the clock). While shutting down nothing is accepted
+  (`503 unavailable`). Shutdown waits for the record; a kill leaves no
+  record.
+- **Acceptance is linearised with shutdown.** Accepting a resolve
+  (registering it with the controller's shutdown tracking) and the
+  shutdown's transition (no more acceptance) are mutually exclusive
+  steps: every resolve is either refused because the shutdown came first
+  (nothing registered, nothing journaled) or accepted and registered
+  before the shutdown's transition, so the shutdown waits for its outcome.
+  No accepted resolve escapes shutdown tracking.
+- **Only `RESOLUTION` precedes a release of roots.** `RESOLVE_REFUSED` and
+  `RESOLVE_INTERRUPTED` are history: no replay derives a resolution, a
+  release or admission from them. Startup recovery settles nothing for
+  them: the build stays unresolved UNCERTAIN with its roots, blocking.
+- **Retry** is a new attempt that observes T1–T5 afresh; nothing of an
+  earlier attempt is read. Each ended attempt has exactly one record,
+  numbered in its `attempt` field (1 + the earlier `RESOLVE_REFUSED` and
+  `RESOLVE_INTERRUPTED`). The evidence is the first unused
+  `resolution/<n>.json`, named by `RESOLUTION {…, n}`; a stopped attempt's
+  uncommitted file is kept and never read (a historical `RESOLUTION`
+  without `n` means 1).
+
+Crash boundaries: implementation notes, Increment 18.
+
 ### 9.4 Admission (D10)
 
 The build execution domain is the host, its nix-daemon and its store;
@@ -2036,7 +2076,7 @@ file size and refuses to append if the actual size differs.
 | `TERMINAL {state, outcome, classifierVersion, evidence n}` | terminal classification |
 | `ROOTS_RELEASE_INTENT {links}`, `ROOTS_RELEASED` | §11.4 |
 | `ROOT_REREGISTERED`, `ROOT_MISSING`, `ROOT_TARGET_INVALID`, `ROOT_MISMATCH` | §11.5, §11.5.1 |
-| `RESOLVE_REFUSED {uid, observations}`, `RESOLUTION {uid, conclusion, evidence sha256}` | §9.3 |
+| `RESOLVE_REFUSED {uid, observations}`, `RESOLVE_INTERRUPTED {uid, reason, stage, observed}`, `RESOLUTION {uid, conclusion, sha256, n}` | §9.3; `attempt` is the resolve attempt's number (5b-8a-D6; 0 on earlier records); `RESOLVE_INTERRUPTED` (5b-8a-D6) is never evidence and never precedes a release |
 | `ROOT_RECOVERED {uid}`, `ROOT_RECOVERY_REFUSED {uid, condition}` | §11.6 |
 | `RECOVERY {observed, decision}` | each startup decision |
 | `NOOP {n, sha256, planId, outPath}` | no-op commit point (§11.8, 5b-7) |
@@ -2104,6 +2144,44 @@ A `TERMINAL` record is final: no later record changes the state or outcome.
 the state. Live execution, shutdown, startup recovery and resolution all
 classify with the same `Classify` over committed evidence.
 
+**Outcome and root release (Increment 19, 5b-8a follow-up).** The state is
+the build's outcome; the root release that follows it (§11.4: input roots
+of SUCCEEDED; input, build and output roots of FAILED; input and build
+roots after `RESOLUTION`) is a separate stage, reported as `rootRelease`,
+derived from the same journal snapshot as the state: `withheld`
+(UNCERTAIN, not resolved: every root kept), `pending` (a required root is
+still a root, or a resolution's `ROOTS_RELEASED` is missing), `incomplete`
+(`RECOVERY release-incomplete`: the kept links are still roots; retried at
+startup), `complete`. It moves only absent → `withheld` → `pending`, absent
+→ `pending`, `pending` → `complete` | `incomplete`, `incomplete` →
+`complete`; `complete` is never shown while a required root is created.
+The operation is **settled** when the state is terminal and `rootRelease`
+is not `pending`, reported as the summary's `settled` field (the one
+derivation the CLI uses). Every record or summary (state, outcome, root
+reports, `rootRelease`, `settled`, `journalHead`) is derived from one
+snapshot of the journal's records, so it never mixes journal states; an
+unreadable record is never settled, a corrupt journal is `withheld`, and
+an unknown terminal state is never `complete`.
+
+**Release diagnostics (5b-8a final hardening).** While `rootRelease` is
+`pending` or `incomplete`, `show` and the list add
+`rootReleaseDiagnostic {condition, inProgress, intentJournaled, error,
+errorAt, guidance}`: what this controller run knows beyond the journal
+(in memory, not durable, never in `record.json`; it changes no state,
+root or admission). `condition`: `running` (the build's workflow or
+resolution is running now, or started or ended while the record was
+read), `failed` (a release error in this run before any intent: nothing
+removed), `uncertain` (intent journaled without `ROOTS_RELEASED`, nothing
+running: links it names may be removed, the release being permitted),
+`awaiting-recovery` (nothing running, no intent, no error), `incomplete`.
+The guidance is to fix the cause and restart the controller (startup
+recovery completes the same release); never to remove roots or store
+paths by hand. No force-release exists. Admission (§9.4) is unchanged: it never waits for a
+SUCCEEDED or FAILED build's release, which only lowers protection of a
+finished build's inputs. No record or format changed; historical
+journals derive the same way. Crash boundaries: implementation notes,
+Increment 19.
+
 **Tests [I] (J1–J12):** crash after each record type (kill between write and
 fsync, between append and `head.json`, between snapshot rename and
 `EVIDENCE`); torn final line → quarantined and truncated; invalid line
@@ -2136,8 +2214,37 @@ document's §14, not made here). There is no OpenAPI document yet.
 - **Bodies:** JSON ≤ 4 KiB, unknown fields refused (existing `decode`).
 - **Errors:** `{error, code}` (existing `api.ErrorResponse`); refusals carry
   the outcome name (for example `refused-orphan-build`) in `code`.
-- **Enablement:** none of these routes is registered before stage 5b-8; until
-  then they return 404 and the CLI reports that host builds aren't enabled.
+- **Enablement (stage 5b-8a, decided 2026-12-02):** a runtime opt-in,
+  `strata.gitops.hostBuild.enable` (default `false`; requires
+  `strata.gitops.enable` and `strata.gitops.nixAttestation.enable`, module
+  assertions). Only then does the controller's configuration have its
+  `hostBuild` section, and the routes are registered only with that
+  section and after host-build startup recovery completed; otherwise
+  (option unset, or recovery failed) none is registered: 404, and the CLI
+  says host builds aren't enabled and names the option. The daemon
+  attestation alone enables nothing. The same handlers serve every build;
+  the test-only `faultinject` tag compiles in fault injection only and
+  plays no part in enablement. Production packages are built without it
+  (`strata version --json`: `"faultInjection": false`).
+- **Evaluator isolation (stage 5b-8a, R2):** the evaluation service runs as
+  the controller's user, which the controller and the agent authorise (the
+  user is in `strata-operators`), and processes repository content. It is
+  therefore isolated by its sandbox: `/run/strata` is inaccessible and it
+  has its own PID namespace (the controller's `/proc/<pid>/root` would
+  otherwise lead back to the sockets). VM test `nixos-eval-isolation`.
+  The same two settings keep the controller's Git credential from it
+  (checked before the 5b-8a commit, at runtime, with a synthetic token):
+  systemd's ACL grants the controller's user read access to
+  `/run/credentials/strata-controller.service` on the host, but the
+  evaluator's own mount namespace doesn't contain it, and without
+  `PrivatePIDs` the controller's `/proc/<pid>/root` would reach it (both
+  shown by negative controls in the test). **Residual risk (shared user,
+  not closed):** the evaluator can read, not write, the controller's state
+  directory (`/var/lib/strata-controller`: build journals, records,
+  repository mirror; the test found no credential there, and the controller passes the token to git only in the environment), and any file the
+  shared user may read in the future; a process of that user outside the
+  sandbox would read the credential. A dedicated evaluator user would
+  remove this and stays recommended (not done in 5b).
 
 **Refusal codes (authoritative list).** Every refusal happens before BUILDING:
 no Nix build client has started, nothing was realised, and the refusal is
@@ -2219,11 +2326,11 @@ executable is never reused.
 
 | Endpoint | Request | Response | Codes | Mutates | Idempotency and concurrency |
 |---|---|---|---|---|---|
-| `POST /api/v1/nodes/{node}/builds` (create and start) | `{}` or `{"expect": {"commit": "<40 hex>", "drvPath": "<store path>"}}` | 202 build summary `{id, state: "PENDING", node, target {commit, tree, flakeLock}, createdAt}` | 202; 400; 403; 404; 409 `busy` (`buildId` of the build in progress), `refused-orphan-build` (ID and reason of the blocking build: any unresolved UNCERTAIN build, whatever its T1–T4 status, or a `journal-corrupt` build; §9.4), `stale` (`expect` differs from the current target); 500 | yes: creates a build | not idempotent by key; a repeated request while one runs gets 409 `busy` with its ID; one build at a time; admission per §9.4 (D10) |
-| `GET /api/v1/nodes/{node}/builds?limit=N&before=<id>` (list) | query only; `limit` 1–100 (default 20) | 200 `{builds: [summary], next: id | null}`, newest first; summary = `{id, state, outcome, resolved, commit, outPath, createdAt, completedAt, roots}` | 200; 400; 403; 404 | no (no Nix operation, no root change) | read-only |
-| `GET /api/v1/nodes/{node}/builds/{id}` (retrieve) | — | 200 full record: identity, states and times, plan summary (B size, frontier size), dry-run result, monitor status, T1–T5 and SC1–SC10 results, classification, evidence summary and hash, roots and their last verification, resolution, `journalHead` | 200; 400; 403; 404 | no | read-only |
+| `POST /api/v1/nodes/{node}/builds` (create and start) | `{}` or `{"expect": {"commit": "<40 hex>", "drvPath": "<store path>"}}` | 202 build summary `{id, state: "PENDING", resolved, node, commit, tree, flakeLock, outPath, createdAt, roots, settled: false}` (the same flat summary as the list; corrected 2026-12-02, D4) | 202; 400; 403; 404; 409 `busy` (`buildId` of the build in progress), `refused-orphan-build` (ID and reason of the blocking build: any unresolved UNCERTAIN build, whatever its T1–T4 status, or a `journal-corrupt` build; §9.4), `stale` (`expect` differs from the current target); 500 | yes: creates a build | not idempotent by key; a repeated request while one runs gets 409 `busy` with its ID; one build at a time; admission per §9.4 (D10) |
+| `GET /api/v1/nodes/{node}/builds?limit=N&before=<id>` (list) | query only; `limit` 1–100 (default 20) | 200 `{builds: [summary], next: id | null}`, newest first; summary = `{id, state, outcome, resolved, commit, outPath, createdAt, completedAt, roots, rootRelease, settled}` (`rootRelease`, §12.5, absent before the terminal state; `settled`, §12.5; all derived from one journal snapshot) | 200; 400; 403; 404 | no (no Nix operation, no root change) | read-only |
+| `GET /api/v1/nodes/{node}/builds/{id}` (retrieve) | — | 200 full record: identity, states and times, plan summary (B size, frontier size), dry-run result, monitor status, T1–T5 and SC1–SC10 results, classification, evidence summary and hash, roots and their last verification, resolution, `lastResolve {outcome: resolved | refused | interrupted, attempt, seq, at, uid, reason, stage, observations}` (the latest resolve attempt that ended with a record; 5b-8a-D6), `journalHead` | 200; 400; 403; 404 | no | read-only |
 | `GET /api/v1/nodes/{node}/configuration` (current status; existing PR 5a resource) | — | adds `build {current: summary | null, lastSucceeded: summary | null}` and `buildAdmission {state: "open" | "busy" | "blocked", blockingBuild, reason}`: `busy` while a build is in progress; `blocked` while any unresolved UNCERTAIN build (whatever its T1–T4 status) or `journal-corrupt` build exists, with `reason` (`unresolved-uncertain`, `resolution-release-pending`, `journal-corrupt`); `open` otherwise (§9.4) | as existing | no | read-only |
-| `POST /api/v1/nodes/{node}/builds/{id}/resolve` | `{}` | 200 `{id, resolved: true, conclusion, rootsReleased}`; admission reopens only once the release is complete (§9.4) | 200 (also when already resolved: returns the existing resolution, no change); 400; 403; 404; 409 `not-uncertain`, `not-established` (conditions listed), `busy` (another resolve or the window holds the gate); 500 | yes, only on success | synchronous, bounded by D9 (600 s); idempotent once resolved; one at a time |
+| `POST /api/v1/nodes/{node}/builds/{id}/resolve` | `{}` | 200 `{id, resolved: true, conclusion, rootsReleased}`; admission reopens only once the release is complete (§9.4) | 200 (also when already resolved: returns the existing resolution, no change); 400; 403; 404; 409 `not-uncertain`, `not-established` (conditions listed), `busy` (another resolve or the window holds the gate); 503 `interrupted` (controller shutdown before the evidence was complete: `RESOLVE_INTERRUPTED`, nothing established), `unavailable` (shutting down, nothing started), `detached` / `not-accepted` (the request ended after / before acceptance; audit only); 500 | yes, only on success | synchronous for the request, bounded by D9 (600 s); the resolve itself runs in the controller's context, so a client disconnect never cancels it (§9.3); idempotent once resolved; one at a time |
 | `POST /api/v1/nodes/{node}/builds/{id}/recover-root` | `{}` | 200 `{id, root: {link, path, verified}, changed}` | 200 (`changed: false` when the root is already valid); 400; 403; 404; 409 `not-eligible` (condition, §11.6), `busy`; 500 | yes, only when eligible and needed | idempotent |
 
 Build summaries and records state UNCERTAIN, FAILED and SUCCEEDED
@@ -2234,10 +2341,10 @@ in the store; this does not establish that the build succeeded".
 
 | Command | Behaviour |
 |---|---|
-| `strata host build [--wait] [--json]` | Creates a build. Without `--wait`: prints "Build <id> accepted (PENDING). This is not a build result; see `strata host show <id>`." and exits 0; **this exit 0 means only that the request was accepted as PENDING, not that anything was built**. With `--wait`: polls the record until a terminal state and prints state, outcome and output path; exit **0 only for SUCCEEDED**, 1 for FAILED, **3 for UNCERTAIN** (D3). If waiting is interrupted or the connection fails, it prints "stopped waiting; build <id> continues; its outcome is unknown to this command" and exits 2. A 409 prints the reason (and blocking build) and exits 1. With `--wait`, exit 0 means SUCCEEDED and nothing else. |
+| `strata host build [--wait] [--json]` | Creates a build. Without `--wait`: prints "Build <id> accepted (PENDING). This is not a build result; see `strata host show <id>`." and exits 0; **this exit 0 means only that the request was accepted as PENDING, not that anything was built**. With `--wait`: polls the record until the operation is **settled** (terminal state and `rootRelease` not `pending`, §12.5; since Increment 19) and prints state, outcome, root release and output path; exit **0 only for SUCCEEDED**, 1 for FAILED, **3 for UNCERTAIN** (D3); the exit code is the outcome: a SUCCEEDED build whose release is `incomplete` exits 0 and says so. It needs the settlement contract: a record without `settled` (an older controller) or with a non-boolean one stops it at once with a compatibility or malformed-reply error (exit 2), never a guess from the state. It also stops with exit 2, changing nothing, on a connection or server error, `--timeout D` ("timed out after D: not a build result"), an interrupt, or a `rootReleaseDiagnostic` condition other than `running`/`incomplete` (the release can't progress in this controller run; its guidance printed): "stopped waiting (<why>); build <id> continues; its outcome is unknown to this command" or, once the outcome is known, "… is SUCCEEDED, its root release was still pending; not settled". A 409 prints the reason (and blocking build) and exits 1; any other failure of the request before acceptance (host builds not enabled, the controller unreachable, a 4xx or 5xx reply, including `503` during a shutdown) also exits 1, with no build created: exit 1 alone doesn't identify a FAILED build. Invalid options exit 2 (usage) before anything is sent; the same code as a stopped wait. With `--wait`, exit 0 means the outcome is SUCCEEDED and nothing else: not that the root release is complete (`rootRelease`; a last line `Result: …` states both). |
 | `strata host history [--limit N] [--json]` | Lists builds newest first: ID, state, outcome, resolved, commit, output, roots. Read-only. |
 | `strata host show <id> [--json]` | Shows one record, with T1–T5, SC1–SC10, monitor status, roots and resolution; for UNCERTAIN it states that Nix may have built and registered outputs and that nothing was retried or removed. Read-only. |
-| `strata host resolve <id> [--json]` | For a build ID (`hb-…`): calls resolve and waits (up to 660 s); exit 0 resolved, 1 refused (conditions printed). For a deployment ID: refused with "deployment resolution arrives with host deployments (M4)", the same command `host-lifecycle.md` §12.7 defines for deployments. |
+| `strata host resolve <id> [--json]` | For a build ID (`hb-…`): calls resolve and waits (up to 660 s); exit 0 resolved, 1 refused or interrupted (conditions printed). If the CLI is interrupted, the resolve continues; `strata host show <id>` shows its outcome (`Last resolve:`). For a deployment ID: refused with "deployment resolution arrives with host deployments (M4)", the same command `host-lifecycle.md` §12.7 defines for deployments. |
 | `strata host recover-root <id> [--json]` | Calls recover-root; prints the verified root or the failed condition; exit 0 or 1. |
 
 `strata host status` (PR 5a) additionally shows the current build and
@@ -2249,7 +2356,8 @@ endpoints and §13.3 commands are implemented (`internal/controller`,
 `internal/hostcli`). **Enablement is unchanged:** the routes are
 registered only in builds made with the test-only `faultinject` tag;
 production builds serve none of them (404) and the CLI then says host
-builds aren't enabled; production enablement is 5b-8. A 409 body adds
+builds aren't enabled; production enablement is 5b-8. *Superseded in
+5b-8a:* enablement is the runtime opt-in of §13.1, in every build. A 409 body adds
 `buildId` (the blocking build) and `conditions` (the conditions not
 established) to `{error, code}`. A create request needs a successful
 evaluation of the current target by the verified planning client (N48):
@@ -2355,6 +2463,9 @@ row or column and is PENDING unless stated. Evidence locations: *VR* =
 | S4 | cancellation and daemon-worker termination | VM | T1–T3 collectors, window, refusal unless `use-cgroups = false` | §8, §2.1 | spike PASS (VR §5); implementation **PASS** unit + VM (`nixos-host-exec`: self-exit, idle, daemon restart, controller kill, external client kill) | VR §5; implementation notes, Increments 13–14 | merge |
 | X6 | 5b-6 realisation (start gate, monitor, T1 Path A/B, window, evidence, recovery) | unit + VM | gate crash points, Nix-not-started proof, monitor violations, Path B, classifications, RS5 preservation, empty-set refusal, N50, mutations | §2, §5.5, §6, §8, §9, §11.5.2, §12 | **PASS** unit + VM (Increments 13–14). §21 item 10 decided (RS5 kept), N51 decided (empty B refused before the gate; T4 unchanged), N50 accepted and hardened. The no-op path itself is 5b-7. The intermittent SUCCEEDED of the "unexpected build activity" subtest (Increment 15) was a race in the test-only `pause` fault action, not in realisation; corrected, the premise is now asserted, re-verified under concurrent VM load (Increment 16) | implementation notes, Increments 13–14, 16 | merge |
 | X7 | 5b-7 controller integration (target epoch and generation, §5.4 workflow, N53, no-op, resolution, recover-root, API/CLI) | unit + VM | target race and restart cases, freshness at every boundary, daemon and client changes, crash at every durable transition, no-op commit point, RS4, retention | §3, §5.4, §9.3, §11.6, §11.8, §13 | **PASS** unit + VM (`nixos-host-build`, executed) | implementation notes, Increment 15 | merge |
+| X8 | 5b-8a production enablement (runtime opt-in, production package, fault injection excluded) | unit + module + VM | option default and assertions; routes only when configured and recovered; production binary reports and ignores fault points; the full workflow through the production package | §13.1 | **PASS** unit + module + VM (`nixos-host-build-prod`, executed) | implementation notes, Increment 17 | merge |
+| EI | evaluator isolation (R2) | VM | the actual `strata-controller-eval@` unit: identity, every host socket, authorised API requests, `/proc/<pid>/root` | §13.1, ADR-0025 | **PASS** VM (`nixos-eval-isolation`, executed): before the change the evaluator got 200 from the controller's and the agent's APIs; after, `/run/strata` hidden, no route through `/proc`, both requests fail; the controller's Git credential (synthetic token) unreadable by every tested path, with a positive control and two negative controls (no sandbox; no `PrivatePIDs`: both read it); state directory readable, not writable (residual risk: dedicated evaluator user recommended) | implementation notes, Increment 17 | merge |
+| RI | resolve lifetime and interruption (5b-8a-D6) | unit + VM | client disconnect before/after acceptance and during observation; shutdown before observation, after T1, during the window, before and during T5, with complete evidence; `RESOLVE_INTERRUPTED` not persisted (failed and torn append); stopped attempt's uncommitted evidence file; retry; attempt numbering; busy and lock release; restart after interruption and after release; `RESOLVE_INTERRUPTED` (also malformed) never resolves, releases or reopens ; acceptance/shutdown linearisation, both orders forced | §9.3, §12.2, §13.2 | **PASS** unit (`hostexec`, `buildctl`, `hostroots`; mutation-checked; also in the production package's check phase) + VM (`nixos-host-build`: real daemon-busy window; shutdown → `RESOLVE_INTERRUPTED`; disconnect after the logged acceptance → `RESOLVE_REFUSED` (B3, deterministic) and → exactly one `RESOLUTION` before `ROOTS_RELEASE_INTENT`, `ROOTS_RELEASED`) | implementation notes, Increment 18 | merge |
 | S5 | daemon-effective configuration attestation | VM | 13-case matrix and §10 tests with the Go producer, `Type=exec` drop-in | §10 | spike PASS (VR §6, §15 K3, K4); implementation PENDING | VR §6, §15 | merge |
 | S6 | derivation JSON and multi-output | unit + VM | decoder, dry-run (incl. empty set), monitor tests | §4–§6 | spike PASS (VR §7); decoder, planner and dry-run (incl. empty set, multi-output) **PASS** unit + VM (`nixos-host-plan`); build-client monitor tests PENDING (5b-6) | VR §7; implementation notes, Increments 3, 11 | merge |
 | S7 | timing and resources | VM + hv-02 (P3) | build duration, memory peak, store growth, root count, window and resolve durations | recorded; within D9 bounds | PENDING | — | merge (measurement) |
@@ -2368,7 +2479,7 @@ row or column and is PENDING unless stated. Evidence locations: *VR* =
 | J | journal | unit + VM crash | J1–J12 | §12 | PENDING | — | merge (S8) |
 | AD | D10 admission | unit + VM | AD1–AD6 (§9.4): unresolved UNCERTAIN without T1; with T1 but not T2; with T1 but not T3; with T1–T4 but unresolved; after successful resolution; `journal-corrupt` | AD1–AD4, AD6 refused `refused-orphan-build`; AD5 admitted; blocking records, journals and roots unchanged | **PASS** unit (`buildctl` `TestAdmission`, `TestJournalCorruptBlocks`, `hostbuild` admission tests) + VM (`nixos-host-build`: UNCERTAIN after a controller kill blocks, a refused resolve and a restart keep it blocked, resolution reopens). Reboot case: unit only | implementation notes, Increment 15 | merge |
 | G | `nixGate` coverage | unit | source test (no Nix outside `nixexec`); window excludes rows 1–8; lock-order checker | §2.2 | source test **PASS** (unit, with 24 bypass mutations and a live mutation); rows 1–8 shared and `BuildClient` slot unit PASS; window exclusion and lock-order checker PENDING (5b-6/5b-7) | implementation notes, Increment 11 | merge |
-| A | API and CLI contract | unit + VM | every §13 endpoint and code, CLI exit codes, disabled routes before 5b-8 | §13 | **implemented (5b-7), PASS** unit (handlers in test builds; production 404) + VM (`nixos-host-build`, test build). Production enablement is 5b-8 | implementation notes, Increment 15 | 5b-8; merge |
+| A | API and CLI contract | unit + VM | every §13 endpoint and code, CLI exit codes, routes absent unless enabled | §13 | **implemented (5b-7), PASS** unit + VM; **production enablement implemented (5b-8a), PASS** unit (routes untagged; not configured and failed recovery give 404; fail-closed caller UID; audit fields; `expect.drvPath`) + VM (`nixos-host-build-prod`, the production package: enabled and disabled nodes) | implementation notes, Increments 15, 17 | merge |
 | C | classifier | unit | C1–C15, E1–E8 | §2 | PENDING | — | 5b-1; merge |
 | P1 | hv-02 lock association and census | hv-02 | §17 | §17 | PENDING | — | **merge-time hard gate** |
 | P5 | hv-02 daemon environment | hv-02 | §17 | allowlist confirmed or extended with evidence | PENDING | — | merge-time check |
@@ -2417,8 +2528,10 @@ before merge.
 ## 20. Implementation stages
 
 Each stage is a separately reviewable PR with its own tests; the host build
-API stays disabled until 5b-8; all merge gates apply to 5b-8. Authorisation
-of every stage is a separate decision.
+API stays disabled until 5b-8 (since 5b-8a: off unless explicitly enabled);
+all merge gates apply to 5b-8: a passing 5b-8a doesn't make the branch
+merge-ready, 5b-8b and 5b-8c are reported separately. Authorisation of
+every stage is a separate decision.
 
 | Stage | Content | Depends on |
 |---|---|---|
@@ -2429,7 +2542,10 @@ of every stage is a separate decision.
 | 5b-5 | Attestation producer (Go), `Type=exec` module drop-in, reader | K3, K4 (done); revision 14 accepted |
 | 5b-6 | Start gate, realisation, monitor, T1–T3 collectors, B5 scan, re-observation window | 5b-1–5b-5 |
 | 5b-7 | Controller integration: state machine, target identity, admission, resolve, recover-root, CLI (API disabled) | 5b-6 |
-| 5b-8 | API enablement; VM merge tests (S1–S8, T-FOD-present, K-derived tests); P1, P5 | all |
+| 5b-8a | API enablement: runtime opt-in (§13.1), evaluator isolation, production-package VM test, fault-injection capability report, fail-closed caller UID, audit fields, `expect.drvPath` validation (implementation gates: unit, module and VM tests) | 5b-7 |
+| 5b-8a-D6 | Resolve lifetime and interruption (§9.3): controller-owned resolve, `RESOLVE_INTERRUPTED`, fresh-attempt retry with numbered evidence files (implementation gates: unit and VM tests) | 5b-8a |
+| 5b-8b | Merge evidence: VM merge tests (S1–S8, T-FOD-present, B5, J, K-derived tests); §18 reconciled | 5b-8a |
+| 5b-8c | Physical validation on hv-02: P1, P5 (recorded separately from VM results) | 5b-8a |
 
 ## 21. Unresolved questions
 
@@ -2464,6 +2580,38 @@ of every stage is a separate decision.
     T4's empty-planned-lock-set rule, §8, is unchanged.)*
 
 ## 22. Scope of this revision
+
+**5b-8a final hardening (2026-12-04; implementation notes Increment 20):**
+§12.5 release diagnostics; §13.3 `--wait`: the settlement contract
+required, `--timeout`, stopping on a release that can't progress. No
+record, state, admission or root change.
+
+**5b-8a follow-up (2026-12-02; implementation notes Increment 19):**
+§12.5 outcome and root release (`rootRelease`, settled); §13.2 summary;
+§13.3 `--wait` waits until settled. No record, state or admission change.
+
+**Stage 5b-8a-D6 (2026-12-02; implementation notes Increment 18):** §9.3
+lifetime, interruption and retry, and (verification closure) the
+acceptance/shutdown linearisation; §12.2 `RESOLVE_INTERRUPTED`, `RESOLUTION`'s
+`n`, the resolve records' `attempt`; §13.2 retrieve (`lastResolve`) and
+resolve (503 codes; the resolve's own context) rows, §13.3 resolve; §18 new
+RI row; §20 5b-8a-D6 row. Only `RESOLUTION` precedes a release of roots, as
+before. Unchanged: D10, the build and plan identity, the target epoch and
+generation, attestation, the start gate, the monitor, T1–T5, the journal
+format and hash chain, root registration and release, RS5, the no-op, N60,
+startup recovery before the API, the route opt-in, evaluator isolation,
+the controller's sandbox.
+
+**Stage 5b-8a (2026-12-02; implementation notes Increment 17):** §13.1
+Enablement (runtime opt-in `strata.gitops.hostBuild.enable`) and evaluator
+isolation; §13.2 create reply corrected to the flat summary (D4, the
+implementation's reply); §13 implementation note superseded; §18 A, new X8
+and EI rows; §20 5b-8 split into 5b-8a (implementation), 5b-8b (merge
+evidence) and 5b-8c (hardware), all merge gates still applying before the
+branch merges. Unchanged: D10, the build and plan identity, the target
+epoch and generation, attestation, the start gate, the monitor, T1–T5,
+the journal, root registration and release, RS5, the no-op, N60, startup
+recovery before the API, the controller's sandbox.
 
 **5b-7 review (2026-12-01; implementation notes Increment 16):** no
 design text changed. §13 implementation note: the interpretation formerly

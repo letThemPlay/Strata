@@ -1605,6 +1605,996 @@ The implementation already behaved this way (`buildctl.current`,
 `buildctl.fresh`, `Controller.PlanningEvaluation`, which only reads the
 recorded result).
 
+## Increment 17: stage 5b-8a (production API enablement)
+
+Authorised 2026-12-02 from `4bba583` (clean tree), after the 5b-8
+pre-implementation review. 5b-8a only: no 5b-8b merge evidence, no 5b-8c
+hardware validation. No host activation, switching or reboot.
+
+### Decisions (2026-12-02)
+
+| # | Decision |
+|---|---|
+| D1 | Runtime opt-in, default off: `strata.gitops.hostBuild.enable` |
+| D2 | Evaluator isolation is a hard security gate: prove the evaluator's access in a VM first, then the smallest change that removes access to both the controller's and the agent's sockets |
+| D3 | Keep root-or-`strata-operators`; no new role |
+| D4 | Correct §13.2's create reply to the flat summary the implementation returns |
+| D5 | 5b-8a (implementation), 5b-8b (merge evidence), 5b-8c (hardware) are separate; a passing 5b-8a doesn't make the branch merge-ready |
+| D6 | Resolve cancellation needs its own design and journal review first; not implemented here (design note below) |
+
+### R2: evaluator isolation, evidence first
+
+Invariant: no process of the evaluation service (which processes
+repository-controlled content) can use Strata's privileged local APIs.
+
+**Before** (VM `nixos-eval-isolation`, probe as the actual
+`strata-controller-eval@` unit, only `ExecStart` replaced): `uid=997
+(strata-controller)`, groups `strata-controller` and `strata-operators`
+(the user is a member); `GET /api/v1/config` on the controller's socket
+**200**, `GET /api/v1/host` on the agent's socket **200**; its own trigger
+socket reachable. The agent trusts that user as the controller for
+Git-managed VMs (`--controller-user`). Incus's admin sockets refused; the
+other reachable sockets are world-accessible system sockets.
+
+**Attempt 1, identity (rejected by its own test):** removing the user from
+`strata-operators` and granting the group to the controller service only
+(`SupplementaryGroups`). The evaluator lost the group, but
+`nixos-gitops` failed: the agent authorises callers by **user-database**
+membership (`api.GroupAuthorizer`), not the process's groups ("uid 997
+(strata-controller) is not in group strata-operators"). Every Strata
+authoriser here is UID-based, so a group can't separate two processes of
+the same user.
+
+**Attempt 2, mount namespace only (rejected by its own test):**
+`InaccessiblePaths = /run/strata` hid the sockets, but the probe still
+connected to both through `/proc/732/root/run/strata/…` (the controller,
+same user, visible under `ProtectProc=invisible`).
+
+**Change:** `InaccessiblePaths = [ "/run/strata" ]` and `PrivatePIDs =
+true` on `strata-controller-eval@` (systemd 262 in the VM; the option
+exists since 257). **After:** `/run/strata/*` hidden, 3 processes visible
+(its own), no `/proc/<pid>/root` route, both API requests fail (`000`);
+the nix-daemon socket stays reachable; evaluation unchanged
+(`nixos-gitops` 22/22, `nixos-host-build`). The user keeps
+`strata-operators`, so the evaluator still holds that gid and the
+controller's UID: the isolation is the sandbox, not the identity. A
+dedicated evaluator user would add identity separation but needs a new
+permission scheme for the controller's repository (the state directory
+`/var/lib/strata-controller` is 0700, umask 0077); not done (recommended
+for a later stage).
+
+### What changed
+
+- **R1 enablement:** `nix/modules/gitops/host-build.nix` (new): the option
+  (default `false`) and its assertions (`gitops.enable`,
+  `nixAttestation.enable`); the controller configuration's `hostBuild`
+  section only with it (formerly with the attestation alone). Go: the
+  compile-time switch (`buildapi_on.go`, `buildapi_off.go`,
+  `HostBuildAPI`) is removed; `Server.Handler` registers the routes iff
+  `Controller.Builds != nil`, which is only with the section and after
+  startup recovery (`Controller.recoverBuilds`, extracted from `serve`;
+  a failure clears `Builds`). The handlers and orchestration are
+  unchanged; the route tests run in every build.
+- **R2:** above (`nix/modules/gitops/default.nix`, eval unit).
+- **R4:** `version.Info.FaultInjection` (`"faultInjection"`), from the
+  compile-time `faultpoint.Enabled`; the text line says "[test build:
+  fault injection]" only when true.
+- **R5:** the CLI's `NotEnabled` names the option; usage text updated.
+- **R6:** the build handlers refuse (403) when the caller's UID is
+  unavailable, before calling anything; nothing is attributed to UID 0.
+- **R7:** the audit line of a host-build request adds `code` (refusal or
+  error code) and `build` (a build created by the request).
+- **R8:** `expect.drvPath`: omitted, or a `.drv` store path by
+  `hostbuild.ValidStorePath` (Nix's grammar); else 400.
+- **Makefile:** the tagged runs add `./internal/version/`; help text.
+
+Not changed: D10, the build and plan identity, the target epoch and
+generation, attestation, the start gate, the monitor, T1–T5, the
+journal and its hash chain, root registration and release, RS5, the
+no-op, N60, startup recovery before the API, the controller's sandbox
+(module test). Nothing reachable activates, switches or reboots.
+
+### D6: resolve cancellation (design note; not implemented)
+
+*Implemented in Increment 18 (stage 5b-8a-D6), with one change to this
+note: the evidence file numbering, found necessary for retry.*
+
+Today: the handler passes the request's context. The observation window
+(`hostexec.observeWindow`) ignores it and runs to its bound (D9, 600 s);
+T5's validity check then fails on the cancelled context and
+`RESOLVE_REFUSED` records "T5 unknown". Roots are never released without
+`RESOLUTION` (fail closed), but the recorded reason is wrong, and
+controller shutdown waits for the window.
+
+Proposal, for review:
+
+1. **Client disconnect** doesn't cancel the operation: resolve runs in the
+   controller's context (as a build does), the request waits for it, and a
+   disconnected client finds the outcome in the build's record or by
+   repeating `resolve` (idempotent; `busy` while it runs).
+2. **Shutdown** cancels it: the window checks the context between
+   observations, T5 isn't run, and a new record `RESOLVE_INTERRUPTED {uid,
+   reason: "shutdown", observations}` is journaled (record only, no root
+   change); a kill without it leaves no record, like today.
+3. **Outcomes** stay distinct: `RESOLUTION` (resolved; the only record
+   after which roots may be released), `RESOLVE_REFUSED` (observation
+   complete, conditions not established), `RESOLVE_INTERRUPTED`
+   (observation incomplete; never evidence). Startup recovery settles
+   nothing for an interrupted resolve: the build stays UNCERTAIN, admission
+   stays blocked, the operator retries.
+4. **Retry:** `opMu` serialises; the next resolve observes afresh (no
+   partial evidence is reused).
+
+This needs: a new journal record type (`buildjournal` known types, §12),
+the window's cancellation, and tests for disconnect, shutdown and kill at
+each point. It changes the journal schema, so it waits for approval; the
+current fail-closed behaviour is kept.
+
+### Tests
+
+- Unit: `controller` `TestHostBuildRoutesNotConfigured`,
+  `TestHostBuildRoutesRecoveryFailed`, `TestBuildRoutesCallerRequired`
+  (mutation-checked: without the check a build is created as UID 0),
+  `TestBuildAuditLine`, `TestCreateExpectDrvPath`; `TestHostBuildRoutes`
+  and `TestHostBuildRoutesAuthorization` now untagged; `version`
+  `TestFaultInjectionReported`, `TestProductionBuildHasNoFaultInjection`
+  (untagged), `TestTestBuildReportsFaultInjection` (tagged); `hostcli`
+  exact not-enabled message.
+- Module evaluation: off by default (the attestation alone doesn't enable
+  it), the section with the option, the controller's sandbox unchanged,
+  both assertions, the evaluator's sandbox settings.
+- VM: `nixos-eval-isolation` (new), `nixos-host-build-prod` (new, the
+  production package), `nixos-host-build` (test build, with the option).
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nixos-eval-isolation`, before the change | 0 (investigation, no assertions yet) | executed: the evaluator got 200 from both APIs |
+| `nixos-gitops` with attempt 1 (identity) | **1** | executed: the agent refused the controller (UID-based authoriser) |
+| `nixos-eval-isolation`, attempt 2 (mount namespace only) | **1** | executed: both sockets reachable through `/proc/<pid>/root` |
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race'` (final) | 0 | executed: 66 package runs (incl. the `faultinject` runs of `controller`, `buildctl`, `faultpoint`, `version`), none cached; lint 0 issues. Earlier attempts failed on formatting, two lint findings in the new tests, and the Nix execution boundary test (a module message named the daemon; reworded, the test unchanged) |
+| `golangci-lint run --build-tags faultinject` | 1 | 1 finding, pre-existing (`faultpoint_inject.go` package comment, Increment 16) |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed: the production package, its check phase ran 29 Go package tests untagged (incl. `TestProductionBuildHasNoFaultInjection`, `TestHostBuildRoutesNotConfigured`) |
+| `nix build .#checks.x86_64-linux.module-eval` | 0 | cases evaluated on the final sources (they run at evaluation time); the results derivation was unchanged, so its build was reused from the store |
+| `nixos-host-build-prod` | 0 | executed (10 subtests, 40.98 s) |
+| `nixos-eval-isolation` | 0 | executed (3 subtests) |
+| `nixos-host-build` | 0 | executed (11 subtests) |
+| `nixos-host-exec` | 0 | executed (10 subtests) |
+| `nixos-gitops` | 0 | executed (22 subtests): evaluation through the isolated evaluator; the controller reaches the agent |
+| documentation: link/anchor/table check of the changed Markdown, `git diff --check` | 0 | executed |
+
+Not run: `make nix-check` and `make vm-test` (the other VM tests don't
+depend on the changed code paths beyond the module, which the module
+evaluation and the five VM tests cover). After these runs only this
+section changed.
+
+### Status
+
+5b-8a is implemented and verified at unit, module and VM level (VM is
+not hardware). 5b-8 is **not** complete: 5b-8b (VM merge tests S1–S8,
+T-FOD-present, B5, J, K-derived; §18 reconciliation) and 5b-8c (P1, P5 on
+hv-02) remain, as do RS3 beyond unit level and physical power-loss
+validation. D6 awaits approval of its design. Open recommendation: a
+dedicated evaluator identity.
+
+## Increment 18: stage 5b-8a-D6 (resolve cancellation and interruption)
+
+Implements the D6 design of Increment 17 (approved 2026-12-02). It changes
+durable journal semantics (one new record type), so the lifecycle and its
+crash boundaries were written down, and the journal ordering checked
+against the root-release invariant, before the code changed.
+
+### Findings before the change
+
+- The resolve handler passed the request's context. The observation
+  window ignored it (it ran to its 600 s bound); T5's validity check then
+  failed on the cancelled context and `RESOLVE_REFUSED` recorded "T5
+  unknown": an interruption recorded as a completed refusal. Shutdown
+  waited for the window. Roots were never released without `RESOLUTION`.
+- **Liveness defect (pre-existing, fail-safe):** the resolution evidence
+  file was always `resolution/1.json`, written with `O_EXCL` on
+  `1.json.tmp`. An attempt stopped after creating either file and before
+  `RESOLUTION` (a crash, a kill, a failed append) made every later attempt
+  fail ("file exists"), so the build could never be resolved and admission
+  stayed blocked. No root was released (the invariant held), but retry
+  was impossible. Fixed here (below), because D6's retry semantics require
+  it.
+- Every decision that releases roots or reopens admission keys on the
+  literal record type `RESOLUTION`: `hostexec.viewResolve`,
+  `hostroots` replay (startup completion of the release, `BuildStatus` for
+  D10), `buildctl` replay (`resolved`, the record view). No code reads a
+  `RESOLVE_REFUSED` payload for a decision. A new type is therefore inert
+  everywhere except `buildjournal.knownType`.
+
+### Resolve lifecycle and crash boundaries
+
+| # | Transition | Component | Durable record | `opMu` | Roots | Process stops here → startup recovery |
+|---|---|---|---|---|---|---|
+| 1 | Not accepted: invalid or unknown ID, node, caller, `busy`, controller shutting down | handler, `buildctl.Resolve` | none | not taken (`busy`: another holds it) | unchanged | nothing to do |
+| 2 | Accepted: `opMu` taken, the operation started in the controller's context (not the request's), counted by the manager's wait group | `buildctl.Resolve` | none | held | protected | build UNCERTAIN, unresolved; all roots kept; admission blocked |
+| 2a | Refused before observing: journal-corrupt, not UNCERTAIN, plan unusable | `hostexec.Resolve` | none (unchanged) | held → released | unchanged | as 2 |
+| 3 | Observing: T1 (Path A, or Path B now), attestation, `nixGate` exclusive, T2–T4 every 250 ms up to 600 s, then T5 | `hostexec.Resolve` | none: observations are in memory only | held | protected | as 2 |
+| 4 | Evidence complete (T1–T5 established) | `hostexec.Resolve` | `resolution/<n>.json` written and fsynced, **not committed** | held | protected | as 2: an uncommitted file is never evidence and never read; the next attempt uses the next unused `n` |
+| 5 | Evidence not established (window complete, or T5 unknown with the controller running) | `hostexec.Resolve` | `RESOLVE_REFUSED {uid, observations}` | held | protected | as 2 |
+| 6 | Interrupted: controller shutdown before the evidence is complete (before or during the window, or before T5 answered) | `hostexec.Resolve` | `RESOLVE_INTERRUPTED {uid, reason, stage, observed}` if the append completes; nothing otherwise | held until the append returns | protected | as 2, whether or not the record is durable |
+| 7 | Resolution committed | `hostexec.Resolve` | `RESOLUTION {uid, conclusion, sha256, n}` (**the commit point**) | held | still protected | `hostroots` recovery completes the release (§9.4, unchanged) |
+| 8 | Roots released | `hostroots.Release` | `ROOTS_RELEASE_INTENT` … `ROOTS_RELEASED` | held | released | intent without `ROOTS_RELEASED`: completed at recovery (unchanged) |
+| 9 | Recovered after a restart | `buildctl.Recover`, before the API | only what 7–8 need | no API yet: no operation can run | per the records | — |
+
+Rules:
+
+1. **Client disconnect** ends only the request: the handler returns
+   (`503 detached`, seen only in the audit line), the operation continues
+   under the controller's context, `opMu` stays held (a new resolve gets
+   `busy`), and its outcome is the build's record (`resolution`, or the
+   new `lastResolve` field) or a repeated `resolve`.
+2. **Controller shutdown** cancels the operation's context. The window
+   checks it before every observation and its sleep is cancellable, so it
+   stops within one observation (≤ 250 ms plus the observation itself).
+   An incomplete window or a T5 not answered → `RESOLVE_INTERRUPTED`; never
+   T5 after an interrupted window; never `RESOLVE_REFUSED` for an
+   interruption. A shutting-down request waits (≤ 5 s) for that outcome and
+   gets `503 interrupted`. Shutdown waits for the operation (the
+   controller's `Wait`), so the record is written before exit unless the
+   process is killed.
+3. Evidence complete before the cancellation (T1–T4 established in a
+   finished window and T5 answered) is complete evidence: the resolution
+   may be committed. Completeness, not the clock, decides.
+4. **Only `RESOLUTION` releases roots**, unchanged: `RESOLVE_INTERRUPTED`
+   is in no replay, and has no decision attached to it anywhere.
+5. **Retry:** a new attempt observes T1–T5 afresh (nothing of an earlier
+   attempt is read; partial observations were never written as evidence).
+   Attempts are numbered in the record's `attempt` field (1 + the number
+   of earlier `RESOLVE_REFUSED`, `RESOLVE_INTERRUPTED` records); a killed
+   attempt leaves no record and gets no number. The evidence file is the
+   first unused `resolution/<n>.json`; leftovers of a stopped attempt
+   (`<k>.json`, `<k>.json.tmp`) are kept, never read and never evidence.
+   `RESOLUTION` names its `n`; a historical `RESOLUTION` without `n` means
+   1.
+
+Ordering check (root-release invariant): the only append that precedes a
+release is `RESOLUTION` (7 before 8), and `RESOLUTION` is appended only
+after the evidence file is durable and T1–T5 were all established in this
+attempt. Every other stopping point (1–6) leaves the journal without
+`RESOLUTION`, which every replay reads as unresolved. The new record and
+the new file numbering add no path to a release.
+
+**Compatibility:** historical journals are read unchanged (no record is
+reinterpreted; `attempt` 0 on older resolve records means "not
+numbered"). A journal with `RESOLVE_INTERRUPTED` read by an older binary is
+journal-corrupt for it (unknown type), so it blocks admission: fail
+closed. No format version change: the record format (§12.2) is
+unchanged; only the set of known types grows.
+
+### What changed
+
+- `buildjournal`: `RESOLVE_INTERRUPTED` is a known record type (the
+  record format, hash chain and verification are unchanged).
+- `hostexec`: the window takes an optional context (resolve only; the
+  realization window passes none and is unchanged) checked before every
+  observation, and reports whether it was cut; the resolve's sleep is
+  cancellable. `Resolve` ends an incomplete attempt with
+  `RESOLVE_INTERRUPTED` (stages `before-observation`, `window`,
+  `before-t5`, `t5`), numbers attempts in the `attempt` field, writes the
+  evidence to the first unused `resolution/<n>.json` and records `n` in
+  `RESOLUTION`.
+- `buildctl`: `Resolve` accepts (lock, not shutting down, request not yet
+  ended) and runs the attempt in a goroutine with the controller's context,
+  counted by the manager's wait group (the controller's shutdown waits for
+  it). The lock is released only after the outcome is journaled and
+  `record.json` materialised, and only then is the outcome reported
+  (reporting first let an immediate retry see `busy`; found by
+  `TestAdmission`). New outcomes: `ErrDetached`, `ErrNotAccepted`,
+  `CodeInterrupted`, `CodeUnavailable`. The record gains `lastResolve`.
+- `controller`: 503 for `interrupted`, `unavailable`, `detached`,
+  `not-accepted` (the code is in the audit line).
+- CLI: `strata host show` prints `Last resolve:` for a refused or
+  interrupted attempt.
+
+### Tests
+
+- Unit, `hostexec` (`resolve_d6_test.go`): `TestResolveInterrupted` (shutdown
+  before the observation, after T1 and the attestation, during the window,
+  after a complete window before T5, during T5: `RESOLVE_INTERRUPTED` with
+  uid, reason, stage, observed and attempt; no refusal, resolution,
+  evidence file, classification change or release; T5 not run after an
+  incomplete window; the gate released; then a retry observes afresh, every
+  observation later than the interruption, attempt 2, resolution released);
+  `TestResolveCompleteBeforeShutdown` (complete evidence → `RESOLUTION`; a
+  complete, unestablished window → `RESOLVE_REFUSED`);
+  `TestResolveInterruptedNotPersisted` (the append refused, then a torn
+  tail: quarantined at reopen, nothing changed, the retry resolves);
+  `TestResolveStoppedAttemptLeftovers` (`1.json.tmp`, `1.json`,
+  `1.json`+`2.json.tmp` left: committed as the next number, the leftovers
+  untouched); `TestResolveAttempts` (refused #1, interrupted #2,
+  resolution #3; idempotent after).
+- Unit, `buildctl` (`resolve_d6_test.go`): `TestResolveClientDisconnect`
+  (before acceptance: nothing started; during the observation: the
+  operation's context not cancelled, resolve and recover-root `busy`, roots
+  protected and admission blocked until the outcome, the outcome then in the
+  record); `TestResolveShutdown` (interrupted within `ShutdownWait`, `Wait`
+  returns, no lock leak, nothing accepted while shutting down, restart:
+  unresolved and protected, the retry resolves with `RESOLVE_INTERRUPTED` <
+  `RESOLUTION` < `ROOTS_RELEASED`, restart after the release: open);
+  `TestResolveDetachedThenShutdown`.
+- Unit, `hostroots`: `RESOLVE_INTERRUPTED`, well formed and malformed (with
+  `RESOLUTION`'s fields), neither reopens admission nor makes recovery
+  release anything nor reads as resolved.
+- **Mutations (each applied, run, restored byte-for-byte):** M1 `hostroots`
+  replay treats `RESOLVE_INTERRUPTED` as `RESOLUTION` → killed (admission
+  open); M2 the same in `hostexec.viewResolve` → killed (the retry returned
+  the "existing" resolution and released roots); M3 the same in `buildctl`'s
+  replay → killed (record resolved); M4 the operation in the request's
+  context → killed (the disconnect cancelled it); M5 no check of the cut
+  window → killed (the interruption recorded as `RESOLVE_REFUSED`, the
+  pre-D6 behaviour; a zero-observation case panics); M6 the fixed
+  evidence number → killed (retry fails "file exists"); M7 no T5
+  cancellation check → killed (recorded "T5 … context canceled" as a
+  refusal); M8 outcome reported before the unlock → killed (`busy`).
+- VM, `nixos-host-build` (test build): a real daemon build (busybox
+  `sleep`) keeps the idle rule unestablished. Shutdown during the window:
+  the controller stopped in 0.1 s; reply `503 interrupted`;
+  `RESOLVE_INTERRUPTED {reason: controller-shutdown, stage: window,
+  observed ≥ 1, uid 0}`; audit line `status 503, code interrupted`; after
+  the restart: unresolved, roots created, none released, `lastResolve`
+  interrupted, admission blocked. Client disconnect (curl timed out, exit
+  28): the controller active, a second resolve `busy`, nothing recorded
+  until the daemon went idle; then the detached attempt recorded its own
+  outcome (attempt 2), audit `code detached`. In the run, that outcome was
+  `RESOLVE_REFUSED`: T1 (Path B) B3 (the controller's cgroup had other
+  processes at that moment) and B5 (an unreadable `environ`), the
+  pre-existing fail-closed behaviour the test's retry loop already
+  tolerates; the next attempt resolved, with `RESOLVE_INTERRUPTED` <
+  `RESOLUTION` < `ROOTS_RELEASED`, admission open.
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race'` (final Go sources) | 0 | executed: 66 package runs, none cached (incl. the `faultinject` runs); lint 0 issues. An earlier run failed on 4 lint findings in the new code (fixed) |
+| `golangci-lint run --build-tags faultinject ./...` | 1 | 1 finding, pre-existing (`faultpoint_inject.go` package comment) |
+| mutation runs M1–M8 | — | executed; all killed; files restored and compared |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed (production package; its check phase runs the untagged Go tests) |
+| `nixos-host-exec` | 0 | executed (10 subtests) |
+| `nixos-host-build-prod` | 0 | executed twice, the second on the final sources (10 subtests) |
+| `nixos-host-build` | 1, 1, 0, 0 | executed: 1st, the test script's type check (a variable shadowed the driver's `log`); 2nd, the fixture's busy build failed (`sleep` not on the builder's PATH; `pgrep` matched its own shell), so the daemon was idle and the resolve correctly resolved: the scenario's precondition, not the code; 3rd and 4th (final sources) passed, 14 subtests |
+| nixfmt, statix, deadnix; `git diff --check` | 0 | executed |
+
+Not run: `nixos-eval-isolation`, `nixos-gitops` (no code path they cover
+changed), `make nix-check`, `make vm-test`. No hardware validation; RS3
+remains unit-level; physical power loss pending.
+
+### Status
+
+5b-8a-D6 is implemented and verified at unit (mutation-checked) and VM
+level. 5b-8 is **not** complete: 5b-8b and 5b-8c remain, as do RS3 beyond
+unit level and physical power-loss validation. ADR-0028 stays Proposed.
+Residual: a kill (not a shutdown) during a resolve leaves no record of the
+attempt (by design: nothing to settle). *The acceptance/shutdown race
+noted here first is closed; see the verification closure below.*
+
+### Verification closure (2026-12-02)
+
+Three gaps of the first 5b-8a-D6 report were closed.
+
+**1. Production package coverage.** The two D6 test files were untracked.
+The package's source is a `lib.fileset` of the flake's git source, which
+contains tracked and intent-to-add files only, so the package's check
+phase never compiled them. They are now intent-to-add (`git add -N`, as
+the other new files of 5b-8a; no content staged). Evidence: the
+production package build's check phase (`checkFlags = [ "-v" ]`) ran and
+passed all 12 tests of the two files (`TestResolveInterrupted`,
+`TestResolveCompleteBeforeShutdown`, `TestResolveInterruptedNotPersisted`,
+`TestResolveStoppedAttemptLeftovers`, `TestResolveAttempts`;
+`TestResolveClientDisconnect`, `TestResolveShutdown`,
+`TestResolveDetachedThenShutdown`, `TestResolveShutdownWinsAcceptance`,
+`TestResolveAcceptanceWinsShutdown`, `TestResolveAcceptanceShutdownRace`,
+`TestRefusalMessageCodeOnce`) in 29 package runs.
+
+**2. Acceptance/shutdown linearisation.** The acknowledged race (a resolve
+accepted as shutdown began could `Add` to the wait group after the
+shutdown's `Wait` had seen zero, escaping it) is closed:
+
+- `buildctl.Manager.accept` is the linearisation point. Under `acceptMu`
+  it refuses (`503 unavailable`, nothing registered) if the shutdown
+  transition happened (`closing`) or the controller's context ended;
+  refuses `not-accepted` if the request has ended; otherwise registers the
+  resolve in a dedicated wait group (`resolves.Add(1)`) **before**
+  releasing `acceptMu`. Then the acceptance is logged ("host build resolve
+  accepted", build, uid), and only then does the operation start.
+- `Manager.Shutdown`, called by the controller's `Run` once its context is
+  cancelled (before `Wait`), sets `closing` under `acceptMu` and only then
+  waits for `resolves` and the running builds.
+- Race-safety: both critical sections take `acceptMu`, so they are totally
+  ordered. If `accept` is first, its `Add` precedes Shutdown's transition
+  and so its `Wait`: tracked. If Shutdown is first, `accept` sees `closing`:
+  refused, nothing registered. `acceptMu` is held only for these checks,
+  never during an operation; it is independent of `opMu`, `mu` and the
+  controller's locks (taken after `opMu`, never the reverse).
+- Unchanged: a client disconnect after acceptance doesn't cancel the
+  operation; shutdown (the cancelled context) interrupts an incomplete
+  attempt (`RESOLVE_INTERRUPTED`); complete evidence may still commit
+  `RESOLUTION` while shutdown waits; a hard kill leaves no record, the
+  build unresolved and protected. Build creation keeps its own wait group
+  and pattern (outside this change).
+
+Deterministic tests (`buildctl`, also under `-race`):
+
+- **Case A, shutdown wins** (`TestResolveShutdownWinsAcceptance`): the
+  transition is observed (a hook after it), then a resolve: `unavailable`;
+  no registration (a hook inside `accept` never ran), the operation never
+  started, nothing journaled, `opMu` free; with and without the ended
+  context, and with the context ended before the transition.
+- **Case B, acceptance wins** (`TestResolveAcceptanceWinsShutdown`): a hook
+  after acceptance cancels the controller's context and starts Shutdown,
+  waiting for its transition, before the resolve starts. The resolve then
+  runs; while it is unfinished Shutdown has not returned; Shutdown returns
+  only after the one terminal record: `RESOLVE_INTERRUPTED` (incomplete;
+  no release; roots protected), or, with complete evidence, `RESOLUTION`,
+  `ROOTS_RELEASE_INTENT`, `ROOTS_RELEASED` (admission open).
+- Supplementary stress (`TestResolveAcceptanceShutdownRace`, 50 rounds,
+  `-race`): both orders occurred (one run: 34 refused, 16 accepted and
+  tracked); never an accepted resolve without its record at shutdown.
+- Mutations: MA (no `closing` check) → Case A fails (deterministic); MB
+  (Shutdown doesn't wait for `resolves`) → Case B fails in 20 of 20 runs;
+  MC (registration after `accept`, outside `acceptMu`) → Case B fails in
+  40 of 40 subtest runs. Restored byte-for-byte.
+
+**3. Successful detached resolve in the VM.** The first disconnect
+scenario's refusal came from the controller's startup sync running just
+after a restart: its `git`/`ssh` children were in the controller's cgroup
+(B3), and `ssh` is non-dumpable (B5 `environ` unreadable). The VM
+scenarios are now deterministic:
+
+- Acceptance boundary: the controller's "host build resolve accepted" log
+  line (written after registration, before the operation starts). The
+  client is a transient unit running curl; stopping the unit after that
+  line is the disconnect (audit `code detached`). No sleeps.
+- **Refusal (kept, now deterministic):** a process placed in the
+  controller's cgroup (what B3 guards against); after acceptance and the
+  disconnect, the resolve continued (`busy`, nothing recorded, roots
+  protected, admission blocked) until the daemon went idle, then
+  `RESOLVE_REFUSED` (attempt 2) with `T1 (Path B): B3: own cgroup has
+  [...]`; still unresolved and blocking.
+- **Success (new):** the stray removed and the controller quiet (its
+  cgroup is exactly its main process, no other process of its user); a
+  daemon build keeps the window running; after acceptance the client
+  disconnects; the resolve continues (`busy`, no record, roots protected,
+  admission blocked); the daemon goes idle; exactly one `RESOLUTION`
+  (attempt 3, uid 0, its `resolution/<n>.json` hashing to its `sha256`),
+  and the records after acceptance are exactly `RESOLUTION`,
+  `ROOTS_RELEASE_INTENT`, `ROOTS_RELEASED`; whole journal
+  `RESOLVE_INTERRUPTED` < `RESOLVE_REFUSED` < `RESOLUTION` <
+  `ROOTS_RELEASED`; the build stays `UNCERTAIN`, resolved; no created
+  input or build root; admission open. (The build's build-root intent,
+  left by the killed realisation, stays `unresolved`: RS5, unchanged.)
+  Executed twice (the second with `--rebuild`), identical outcomes.
+
+**Message:** a refused resolve rendered its code twice
+(`interrupted: interrupted: …`): `buildctl` put hostexec's whole message
+(code included) in the refusal's reason, and `Refusal.Error()` prefixes
+the code. The reason is now the conditions alone; the `code` and
+`conditions` fields are unchanged (`TestRefusalMessageCodeOnce`; the VM
+reply has `interrupted:` once).
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed: 66 package runs, none cached; lint 0 issues |
+| focused `go test -race -count=3` of the ordering tests; mutations MA–MC | 0; killed | executed |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed; check phase ran the 12 D6 tests (above) |
+| `nixos-host-exec` | 0 | executed (10 subtests) |
+| `nixos-host-build-prod` | 0 | executed (10 subtests) |
+| `nixos-eval-isolation` | 0 | executed (3 subtests) |
+| `nixos-gitops` | 0 | executed (22 subtests) |
+| `nixos-host-build` | 1, 1, 0, 0 | executed: 1st, the fixture's stray process was also `sleep 900` (the busy build's stop check waited for it); 2nd, the transient `hb-busy` unit's name wasn't reusable (a killed nix-build left it failed); 3rd and 4th (`--rebuild`) on the final sources passed, 14 subtests |
+
+## Increment 19: build completion and root-release semantics (5b-8a follow-up)
+
+The parallel `make vm-test` run of Increment 18 failed in
+`nixos-host-build-prod`'s full build: `strata host build --wait` returned
+`SUCCEEDED` while the build's input roots were still `created`. That is not
+only test timing: the completion contract callers rely on was undefined.
+Design first (below), checked against the current code, then the change.
+
+### Findings (current code)
+
+- Realisation (`hostexec` `commit` → `terminal`): `EVIDENCE` (the commit
+  point), `TERMINAL {state}`, `STATE`, then `Roots.Release`: input roots of
+  a SUCCEEDED build; input and build roots of a FAILED one. `Release`
+  journals `ROOTS_RELEASE_INTENT {links}`, unlinks, then `ROOTS_RELEASED`
+  (all unlinked) or `RECOVERY {decision: release-incomplete, preserved}`
+  (some link not removable: kept, so still a root).
+- No-op (`buildctl` `completeNoop`): `STATE`, `TERMINAL SUCCEEDED
+  already-present`, then the input roots' release; the output root stays.
+- Refusal before BUILDING (`buildctl` `fail`): `STATE`, `TERMINAL FAILED`,
+  then input, build and output roots released.
+- UNCERTAIN: nothing released until `RESOLUTION` (D6, unchanged), then
+  input and build roots.
+- Startup recovery (`hostroots` step 4) completes every one of these:
+  roots of the required kinds still created after `TERMINAL` → `Release`;
+  a pending intent is completed with its own link list (no second intent);
+  after `release-incomplete` the intent stays pending and is retried at the
+  next start. Idempotent: an absent link is removed successfully.
+- Admission (D10) treats a build as in progress until `TERMINAL`; input
+  roots of a finished build don't block. Release only lowers protection of
+  a finished build's inputs: a pending or incomplete release keeps more
+  roots, never fewer.
+- Callers that assume "SUCCEEDED ⇒ inputs released": `strata host build
+  --wait` (returns at the first terminal state) and the VM test's full
+  build. The API exposes the state and `rootReports`, but no completion
+  condition for the release.
+
+### Models
+
+- **A. `SUCCEEDED` is the build's outcome; root release is a separate,
+  observable stage.** The state stays exactly what `TERMINAL` records (the
+  classification of committed evidence). A new derived field reports the
+  release; callers that need it wait for it.
+- **B. The visible `SUCCEEDED` is held back until the release is
+  journaled.** Rejected: `TERMINAL` is the journal's terminal commit and
+  every replay (recovery, retention's "SUCCEEDED builds", recover-root,
+  admission) keys on it; B needs a second notion of terminal state, or a
+  view that contradicts the journal, and it reinterprets historical
+  journals. A release failure (a root kept, which is safe) would make a
+  build whose output was built, verified and rooted look not succeeded: a
+  false negative about the build, caused by cleanup. And FAILED builds
+  release roots too: B would hide failures as well.
+
+**Chosen: A.**
+
+### Contract
+
+The record (and every summary: create, list, show, `configuration`'s
+`build`) carries `rootRelease`, derived from the same journal snapshot as
+`state`:
+
+| `rootRelease` | When | Roots |
+|---|---|---|
+| (absent) | not terminal | as the build's stage requires |
+| `withheld` | UNCERTAIN, no `RESOLUTION` | every root kept (D6, D10) |
+| `pending` | terminal (or resolved), and a required root is still created or a required link is in an intent without `ROOTS_RELEASED` | still roots: protected |
+| `incomplete` | the pending intent's release ended `release-incomplete` | the preserved links are still roots; retried at the next controller start |
+| `complete` | no required root created, no required link pending; for a resolved UNCERTAIN build, `ROOTS_RELEASED` after `RESOLUTION` | released |
+
+Required kinds: SUCCEEDED, input; FAILED, input, build and output;
+resolved UNCERTAIN, input and build. Unresolved intents (RS5) are never
+"released": they stay `unresolved` in `rootReports` whatever
+`rootRelease` says, which concerns created roots only.
+
+**State-machine acceptance rule.** Per build, `rootRelease` moves only
+along: absent → `withheld` → `pending` (UNCERTAIN, at `RESOLUTION`);
+absent → `pending` (at `TERMINAL` SUCCEEDED or FAILED); `pending` →
+`complete` (`ROOTS_RELEASED` covering every required root) or
+`incomplete` (`release-incomplete`); `incomplete` → `complete` or stays
+(a retry at startup). `complete` is absorbing for the required kinds. A
+record never shows `complete` while a required root is `created`. The
+**overall operation is settled** exactly when the state is terminal and
+`rootRelease` is not `pending`; `strata host build --wait` returns only
+then (the summary's `settled` field since the review below; first a
+`Settled()` method). Exit codes are
+unchanged (by state; SUCCEEDED is 0 also with `incomplete`, which is
+printed and in `--json`: a kept root is a cleanup outcome, not a build
+outcome).
+
+- Execution success: `TERMINAL SUCCEEDED` (unchanged).
+- Release intent: `ROOTS_RELEASE_INTENT` (unchanged).
+- Release completion: `ROOTS_RELEASED` (unchanged).
+- Overall completion: terminal ∧ `rootRelease` ≠ `pending`.
+- Uncertain or interrupted cleanup: `pending` (interrupted: recovery
+  completes it) or `incomplete` (a link couldn't be removed: kept).
+- Admission: unchanged. SUCCEEDED and FAILED builds don't block once
+  `TERMINAL` is journaled, whatever `rootRelease` is; UNCERTAIN blocks until
+  `RESOLUTION` and `ROOTS_RELEASED` (D10, D6).
+- Protection: a root is released only by `Release` after `TERMINAL` of
+  the right state, or after `RESOLUTION`; nothing changed.
+
+No journal record, state or format changes: `rootRelease` is derived from
+existing records, so historical journals read the same way (an old
+SUCCEEDED build whose release completed reads `complete`).
+
+### Crash boundaries and the test mechanisms
+
+| Process stops after | Visible before restart | Startup recovery | After |
+|---|---|---|---|
+| `TERMINAL` (before `STATE`/intent) | SUCCEEDED, `pending` | releases the required roots (one intent, one `ROOTS_RELEASED`) | `complete` |
+| `ROOTS_RELEASE_INTENT` (before any unlink, or after some) | SUCCEEDED, `pending` | completes the pending intent's own links (no second intent; an already-removed link is success) | `complete` |
+| `release-incomplete` | SUCCEEDED, `incomplete` | retries the pending intent | `complete`, or `incomplete` again (kept) |
+| `ROOTS_RELEASED` | `complete` | nothing | `complete` |
+
+Mechanisms: unit tests stop the process by construction (the journal is
+the only durable state, so a crash is "the last durable append was X":
+the test writes the journal up to X with the real `hostroots` code or by
+appending X itself, then starts a new `Manager` on the same directory and
+runs `Recover`); a hook in the test executor pauses a live build between
+`TERMINAL` and the release. In the VM (test build), the existing fault
+points kill the controller with SIGKILL at `exec-after-terminal` and
+`release-after-intent`.
+
+### What changed
+
+- `buildctl`: the replay derives `rootRelease` (`withheld`, `pending`,
+  `incomplete`, `complete`) from the same journal snapshot as the state;
+  `Summary.RootRelease`; `Summary.Settled()`, the one completion
+  condition (now the `settled` field: review below). A corrupt journal is `withheld`.
+- CLI: `strata host build --wait` waits for `Settled()`; `strata host
+  show` prints `Root release:`; stopping the wait after the outcome says
+  the release was still pending.
+- Executor, journal, recovery and admission: unchanged (no record, state
+  or format change).
+- `nixos-eval-isolation` (test only): the probe's reader waited only
+  socat's default 0.5 s after its stdin's EOF; under the load of the full
+  parallel `make vm-test` the sandboxed probe unit started later than that
+  and the read came back empty (an `AssertionError` with no message).
+  `-t 60` (bounded by `timeout 60`). No isolation assertion changed.
+
+### Tests
+
+- `hostexec` `TestReleaseAfterTerminal`: the release (input roots only)
+  is called after `EVIDENCE`, `TERMINAL`, `STATE`; UNCERTAIN releases
+  nothing.
+- `buildctl` (`release_test.go`), the test executor paused or stopped with
+  `runtime.Goexit` exactly where hostexec releases:
+  - A `TestReleaseStageAfterSuccess`: paused: SUCCEEDED, `pending`, not
+    settled, input roots created, the same in list and status, admission
+    open; then `complete`, settled, inputs released, after `TERMINAL`
+    exactly `STATE`, `ROOTS_RELEASE_INTENT`, `ROOTS_RELEASED`.
+  - B `TestReleaseCrashAfterTerminal`: before restart `pending`; restart:
+    `complete`, one intent, one `ROOTS_RELEASED`; a second restart writes
+    nothing.
+  - C `TestReleaseCrashDuringRelease`: intent durable, before any unlink
+    and after one: restart completes the same intent (one intent), every
+    link gone.
+  - D `TestReleaseIncomplete`: a link no longer Strata's own (kept, never
+    deleted): `incomplete` (settled, kept, admission open); a restart
+    retries the same intent (still `incomplete`); once removable,
+    `complete`.
+  - E `TestReleaseConcurrentObservation`: 8 observers (show, list,
+    `Settled`) all saw `pending` before the release was allowed; none saw
+    a terminal state without `rootRelease`, settled while pending,
+    `complete` then anything else, or settled with created input roots.
+  - F `TestReleaseNoopAndResolution`: no-op `complete` with its output
+    root kept; UNCERTAIN `withheld` (also after `RESOLVE_INTERRUPTED`),
+    `pending` after `RESOLUTION` (D10 `resolution-release-pending`),
+    `complete` after recovery; `RESOLUTION` without its `ROOTS_RELEASED`
+    and no live root: `pending`, never `complete`.
+- `hostcli`: `--wait` polls through `pending` to `complete`; `incomplete`
+  printed with exit 0; stopped while pending says so.
+- Mutations (applied, run, restored): `Settled` ignoring the release,
+  SUCCEEDED always `complete`, the CLI waiting for the state only,
+  `incomplete` not reported, a resolution without its `ROOTS_RELEASED`
+  read as complete: all killed (the last after adding its case; the
+  pending-intent check was removed as redundant: a link in a pending
+  intent is always still live).
+- VM `nixos-host-build` and `-prod` full build: after `--wait`,
+  `rootRelease: complete`, every input link gone, `TERMINAL` <
+  `ROOTS_RELEASE_INTENT` < `ROOTS_RELEASED`, `Root release: complete`
+  shown; no-op `complete`. `nixos-host-build` (test build): the controller
+  killed at `exec-after-terminal`: after the restart SUCCEEDED `complete`;
+  after `TERMINAL` no `STATE` (the live executor never got there) and
+  exactly one intent and one `ROOTS_RELEASED` (startup recovery's), inputs
+  gone, the build root kept, admission open. The intent-durable crash is
+  covered by unit C and the existing `nixos-host-roots`
+  (`release-after-intent`); that fault point isn't used in
+  `nixos-host-build` because every release (also retention at startup)
+  hits it.
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed: 66 package runs, none cached; lint 0 issues |
+| focused `-race` lifecycle tests; mutation runs | 0; killed | executed |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed; its check phase ran the new tests (A–F, `TestReleaseAfterTerminal`, `TestBuildCommands`) after `git add -N` of the two new test files |
+| `make nix-check-novm` | 0 | executed |
+| `make vm-test` (1st) | **2** | executed: `nixos-eval-isolation` failed (the probe read, above); Nix stopped the other tests |
+| `make vm-test` (2nd, final code) | 0 | executed: 16 VM tests (host-build 15 subtests, host-build-prod 10, host-exec 10, eval-isolation 3, gitops 22, host-roots 30, and the rest); `nixos-agent` (7 subtests, passed in the 1st run on these sources) and `nixos-installer` (no driver) from the store |
+| documentation checks, `git diff --check` | 0 | executed |
+
+Only this section of the notes changed after the VM runs.
+
+### Status
+
+The completion contract is explicit: SUCCEEDED (or FAILED, UNCERTAIN) is
+the outcome; `rootRelease` is the release after it; the operation is
+settled when terminal and not `pending`; `--wait` returns only then.
+Crash and failure paths stay fail-closed (a pending or incomplete release
+keeps roots; recovery is idempotent). 5b-8 is **not** complete: 5b-8b and
+5b-8c remain; RS3 beyond unit level and physical power loss pending.
+ADR-0028 stays Proposed. Residuals: a release that can never remove a
+foreign link stays `incomplete` until an operator removes the link;
+`rootRelease` and `rootReports` are read from two snapshots (monotonic:
+`rootReports` can only be later, never contradict `complete`); build
+creation's registration with shutdown is not linearised (Increment 18).
+
+### Review: snapshot consistency, completion semantics, merge readiness
+
+**Snapshot consistency (corrected).** A record was assembled from up to
+three snapshots of the journal's records: the replay for state, outcome
+and `rootRelease`; `hostroots.Status` (another `Records()` call) for the
+root reports and the `roots` string; and `Show`'s `journalHead`. All are
+journal-only (no filesystem read: a link removed between reads changes
+nothing until `ROOTS_RELEASED`). Records only grow, so no false `complete`
+was possible, but a record could mix states (`rootRelease: pending` next
+to roots already `released`, a head newer than the derivation), and
+`rootRelease` and the root reports were two derivations. Now:
+
+- One snapshot: `recordOf(j, recs)` derives state, outcome, the root
+  reports (`hostroots.StatusOf(j, recs)`), `rootRelease`, `settled` and
+  (`Show`) `journalHead` from one `Records()` copy.
+- One derivation: `rootRelease` is computed from that snapshot's own root
+  reports (a required kind `created` ⇒ not `complete`), so `complete` and
+  a created required root can't coexist by construction.
+- `settled` is a summary field (it replaces the `Settled()` method),
+  computed once (`settled(state, rootRelease)`); `--wait` reads it.
+- Fail closed: a root status error now fails the record (it used to give
+  empty root reports); an unreadable record is never settled (`List`
+  shows it `UNCERTAIN unreadable`, unsettled); a corrupt journal is
+  `withheld`; an unknown terminal state is `pending`, never `complete` or
+  settled.
+
+Guarantee: every record or summary equals the derivation of one journal
+prefix (the snapshot it read), so any interleaving of readers with
+appends (the outcome, an intent, an unlink, `ROOTS_RELEASED`, recovery,
+resolution) is observed as some prefix. Tests: `TestRecordPrefixes`
+derives the record from every prefix of real journals (built; killed
+after the outcome and recovered; incomplete then completed; FAILED by
+refusal; UNCERTAIN, `RESOLVE_INTERRUPTED`, `RESOLUTION`, release) and
+checks: terminal ⇔ `rootRelease` set; `settled` = the derivation; never
+settled while pending; only allowed transitions; `complete` never with a
+required root created nor without `ROOTS_RELEASED` in the snapshot.
+`TestShowIsOneSnapshot`: during a concurrent release every `Show` equals
+the derivation of exactly the prefix its own head names.
+`TestRecordUnknownTerminalState`. Mutations: `rootRelease` ignoring the
+root reports, `settled` ignoring `pending`: killed deterministically; the
+head from a later snapshot: killed in 26 of 30 runs (only an append
+between the two reads exposes it; the single read is the guarantee).
+
+**Completion semantics.** Outcome: `state`/`outcome` (final once
+journaled). Release: `rootRelease`. Finished: `settled`. Exit codes of
+`strata host build --wait`, unchanged: 0 SUCCEEDED, 1 FAILED (or a
+refusal), 3 UNCERTAIN, 2 stopped waiting; **0 means the outcome
+SUCCEEDED, not that the release is complete**. The text output ends with
+`Result: …` stating both (`Result: SUCCEEDED; root release complete.`,
+`Result: SUCCEEDED, but its root release is INCOMPLETE: …`, `Result:
+UNCERTAIN; every root is withheld until the build is resolved …`);
+stopped while pending: `… is SUCCEEDED, its root release was still
+pending`. With `--json` stdout is only the record (`state`, `outcome`,
+`rootRelease`, `settled`, `rootReports`); the administration guide has a
+`jq` example. Additive JSON fields only (`rootRelease`, `settled`; also in
+the 202 create reply, `settled: false`). The CLI and the controller ship
+in one package: a CLI talking to an older controller (no `settled`)
+waits until interrupted (deferred, below).
+
+**Combined 5b-8a, D6 and Increment 19 diff review.**
+
+| # | Finding | Class |
+|---|---|---|
+| 1 | Records mixed journal snapshots (above) | Important: corrected |
+| 2 | Docs said `--wait` exit 0 "means SUCCEEDED and nothing else" without saying it isn't the release; no settlement field | Important: corrected (docs, `settled`, `Result:` line) |
+| 3 | Authorization: unchanged middleware (root or `strata-operators`) on every route; host-build routes only with the configuration and a completed recovery; fail-closed caller UID | no finding |
+| 4 | Evaluator: `InaccessiblePaths=/run/strata`, `PrivatePIDs=true`, `User=strata-controller` kept (module test, VM `nixos-eval-isolation`) | no finding |
+| 5 | Audit: uid, method, path, status, code, build ID; no bodies, no Nix output; the resolve acceptance log has build and uid only | no finding |
+| 6 | Journal: one new type (`RESOLVE_INTERRUPTED`); `RESOLUTION` gains `n`; resolve records' `attempt`; no format change; old binaries read a new journal as corrupt (fail closed) | no finding |
+| 7 | Fault injection compiled only with the `faultinject` tag; production package reports and ignores it (VM) | no finding |
+| 8 | Every new test file is tracked or intent-to-add (the package's source includes it; its check phase ran them) | no finding |
+| 9 | `--wait` waits as long as the release is `pending`: if the live release can't journal (an append error), it stays pending until the controller restarts (startup recovery completes it); the state is truthful, the wait ends only by interruption | Deferred: a bound or a live retry is a behaviour change |
+| 10 | CLI against an older controller (no `settled`): `--wait` never settles | Deferred: one package; documented |
+| 11 | Build creation's registration with shutdown isn't linearised (Increment 18) | Deferred |
+| 12 | A dedicated evaluator identity (R2 recommendation) | Deferred |
+| 13 | Tagged lint: `faultpoint_inject.go` package comment (Increment 16) | Deferred (pre-existing) |
+
+Verification of the review (final sources):
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed: 66 package runs, none cached; lint 0 issues (a first run found one lint issue in a new test; fixed by parsing the whole `--json` output) |
+| focused `-race` record, release and CLI tests; mutations | 0; killed | executed |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed; its check phase ran every new test (`TestRecordPrefixes`, `TestShowIsOneSnapshot`, `TestRecordUnknownTerminalState`, the release, resolve and CLI tests): 29 package runs, no failure |
+| `make nix-check-novm` | 0 | executed |
+| `make vm-test` (the full suite, one run) | 0 | executed: all 17 VM test drivers (host-build 15 subtests, host-build-prod 10, host-exec 10, eval-isolation 3, gitops 22, host-roots 30, host-plan 11, nix-attest 12, lock-observation 17, agent 7, host 8, incus 15, networks 9, nic-names 6, storage 8, vms 19, install-ext4 4); `nixos-installer` has no driver (built by `nix-check-novm`) |
+
+Only this table changed after the runs.
+
+No blocker. Merge readiness of the implementation stage only: the merge
+gates (5b-8b VM merge tests, §18 reconciliation; 5b-8c P1, P5 on hv-02)
+are not met, so the branch is not merge-ready and ADR-0028 stays
+Proposed.
+
+## Increment 20: CLI compatibility and root-release failure observability (5b-8a final hardening)
+
+### Findings (current code)
+
+- **Compatibility.** The controller's API has no version endpoint (the
+  version is a free-form `git describe` string, not comparable). A CLI's
+  `--wait` decoded the record into Go types: a record without `settled`
+  (an older controller) decoded as `settled: false`, so `--wait` polled
+  forever. A connection or server error stopped waiting (exit 2) without
+  saying why.
+- **Release failures (traced).** `hostroots.Release`: (1) the intent
+  append fails → nothing removed, error returned; (2) an unlink fails →
+  the link kept, `RECOVERY release-incomplete` (durable: `incomplete`);
+  (3) the `ROOTS_RELEASED` append fails after unlinks → links gone, intent
+  durable, error returned; (4) a torn append → at the next start the tail
+  is quarantined (the journal is otherwise as before it). Live, the error
+  ends the build's workflow (logged "host build refused or failed"); the
+  release is retried only by startup recovery (idempotent: the pending
+  intent's own links, an absent link counts as removed); the record stays
+  `pending`, unsettled; `--wait` waited until interrupted. Startup
+  recovery that can't release fails host-build recovery: the controller
+  then serves no host-build route (fail closed), and the CLI said only
+  that host builds weren't enabled. Durable evidence distinguishes "intent
+  journaled" from "not"; a failed write itself can't be recorded.
+
+### Design
+
+- **Compatibility boundary: strict response validation**, no version
+  protocol. `--wait` requires `settled` present and a JSON boolean; absent
+  → a compatibility error, non-boolean → a malformed-reply error; either
+  stops at once (exit 2), never a guess, never a state-only fallback,
+  nothing changed. Other commands decode as before (an older controller's
+  `show` and `history` work).
+- **Diagnostics in memory, beside the journal.** Per build, the
+  controller run keeps whether its workflow or resolution is running
+  (begun before the build is visible, ended when it returns) and the last
+  release error of this run (recorded when the outcome is journaled but
+  the remaining records or the release fail). `Show` and `List` derive
+  `rootReleaseDiagnostic` while `rootRelease` is `pending` or
+  `incomplete`: `running`, `failed`, `uncertain`, `awaiting-recovery`,
+  `incomplete`, with guidance. To never report a just-finished operation
+  as stuck, the live state is read before and after the journal snapshot;
+  if an operation ran at either read or started or ended in between (a
+  generation counter), the condition is `running`. Not in `record.json`
+  (which must equal the journal's replay); not durable (lost at a
+  restart, when startup recovery has run anyway). It changes no record,
+  `rootRelease`, `settled`, admission or root. No force-release.
+- **`--wait` stops** (exit 2, the build continues) on a condition other
+  than `running` or `incomplete` (the release can't progress in this run),
+  printing the record and its guidance; on a connection or server error,
+  saying why; and on `--timeout D` (new, optional, default none: the
+  previous behaviour), "timed out after D: not a build result". Exit 1 stays
+  only `FAILED` or a refusal.
+- The not-enabled message also names a failed startup recovery of host
+  builds (the controller's log says why).
+- Found while testing (a `-race` run): the build's "ended" mark first ran
+  after the wait group's `Done` (deferred calls unwind inner first), so
+  `Wait` could return while the build still counted as running and a
+  `show` said `running`. It now runs inside `run`, before `Done`
+  (20 repeated `-race` runs of the release tests pass).
+
+### Tests
+
+- `buildctl` (`diag_test.go`; journal writes fail deterministically: a
+  torn record makes the file larger than the journal expects, so the next
+  append is refused, and the tail is quarantined at the next start):
+  A `TestReleaseIntentWriteFails` (SUCCEEDED, `pending`, unsettled,
+  `failed` with the error, no intent, every input link still present,
+  admission open, the list says the same, `record.json` without the
+  diagnostic; restart: `complete`, one intent, one `ROOTS_RELEASED`); B
+  `TestReleaseCompletionWriteFails` (intent durable, links removed,
+  `ROOTS_RELEASED` refused: `uncertain`, never complete; restart: the same
+  intent completed once); `TestReleaseDiagnosticConditions` (`running`
+  while paused, gone after; `awaiting-recovery` and `uncertain` after a
+  stop); `TestResolutionReleaseWriteFails` (D6: `RESOLUTION` durable, its
+  release refused: `failed`, admission blocked
+  `resolution-release-pending`; restart: complete, open);
+  `TestDiagnoseReads` (the before/after reads, deterministic).
+- `hostcli` `TestWaitContract`: an older controller's record (no
+  `settled`): exit 2 after one request, "predates the settlement
+  contract", no result printed; `show` of it works; `"settled": "yes"`:
+  exit 2 after one request; `settled` false then true: waits, exit 0; a
+  500 while polling: exit 2 with the error; `--timeout 300ms` on a running
+  build: exit 2 "timed out after 300ms: not a build result", no `FAILED`,
+  and `show` still answers; `--timeout` without `--wait`: usage; release
+  `failed`, `uncertain`, `awaiting-recovery`: exit 2 after one request with
+  the condition, the error and the guidance; `running`: keeps waiting to
+  `complete`. The not-enabled message test names the recovery case.
+- Mutations (applied, run, restored): a missing `settled` read as false;
+  `--wait` ignoring the diagnostic; the release error not noted; the
+  generation ignored: all killed (the last after adding
+  `TestDiagnoseReads`).
+- VM: not extended (a journal-write failure needs a failing disk at an
+  exact point; the unit tests reach the same code with the real journal
+  and roots). The production VM test checks the new not-enabled message.
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed: 66 package runs, none cached; lint 0 issues. Earlier runs: one lint finding (a doc comment) and the ordering defect above, both fixed |
+| focused `-race` tests (`-count=20` for the release tests); mutations | 0; killed | executed |
+| `nix build .#packages.x86_64-linux.strata` | 0 | executed; its check phase ran every new test (`TestReleaseIntentWriteFails`, `TestReleaseCompletionWriteFails`, `TestReleaseDiagnosticConditions`, `TestResolutionReleaseWriteFails`, `TestDiagnoseReads`, `TestWaitContract`, and the earlier ones): 29 package runs, no failure; `diag.go` and `diag_test.go` intent-to-add |
+| `make nix-check-novm` | 0 | executed |
+| `make vm-test` (the full suite, one run) | 0 | executed: all 17 VM test drivers, 206 subtests (host-build 15, host-build-prod 10, host-exec 10, eval-isolation 3, gitops 22, host-roots 30, and the rest); `nixos-installer` has no driver |
+
+Only this table changed after the runs.
+
+### Review (combined 5b-8a, D6, Increments 19 and 20)
+
+| # | Finding | Class |
+|---|---|---|
+| 1 | `--wait` against an older controller waited forever | Important: corrected (strict validation) |
+| 2 | A release that couldn't journal left `--wait` waiting until interrupted, with no diagnosis | Important: corrected (diagnostic, guidance, `--wait` stops; `--timeout`) |
+| 3 | A failed startup recovery of host builds read as "not enabled" in the CLI | Important: corrected (message) |
+| 4 | Diagnostics are process-local and not durable (the journal may be what failed); after a restart only the journal's evidence remains (startup recovery has run by then) | Deferred: by design, documented |
+| 5 | No controller health field says why host-build recovery failed (only its log) | Deferred: a status field is new API |
+| 6 | Build creation's registration with shutdown isn't linearised (Increment 18) | Deferred |
+| 7 | A dedicated evaluator identity (R2 recommendation) | Deferred |
+| 8 | Tagged lint finding in `faultpoint_inject.go` (Increment 16) | Deferred (pre-existing) |
+| 9 | Authorization, route enablement, evaluator sandbox, audit content, journal format, fault-injection boundary: unchanged by this increment | no finding |
+
+No blocker. RS3 stays unit-level; physical power loss unvalidated; the
+merge gates (5b-8b, 5b-8c) are not met; ADR-0028 stays Proposed.
+
+## Increment 21: pre-commit corrections (exit-code documentation, evaluator credential isolation)
+
+Two Important findings of the final combined review, corrected before the
+5b-8a commit. No behaviour, API, journal or sandbox setting changed.
+
+### Exit codes (documentation)
+
+`docs/administration/host-deployment.md` said "Exit 1 is only ever the
+outcome `FAILED` or a refusal". The CLI (`hostcli.runBuild`'s `fail`,
+`cli.ExitError`) also exits 1 when the request itself fails before a
+build exists: host builds not enabled (404), the controller unreachable,
+or another error reply (400, 5xx, 503 during a shutdown); and invalid
+options exit 2 (`cli.ExitUsage`), the same code as a stopped `--wait`.
+Corrected: an exit-code table per command in the administration guide
+(`#exit-codes`), the addendum's §13.3 `build` row, and the CLI's usage
+text. Exit codes are unchanged.
+
+### Evaluator credential isolation (runtime evidence)
+
+The controller's Git credentials come through systemd `LoadCredential`
+(`gitops-ssh-key` for `ssh://`, `gitops-token` for `https://`), read from
+`--credentials %d`; the token is passed to `git` in its environment
+(`GIT_CONFIG_VALUE_0`), never written to a file. `nixos-eval-isolation`
+now has a synthetic random token (created at boot, root 0600, outside the
+store, never printed) and a probe inside the actual evaluator unit:
+
+| Path or method | Evaluator (actual unit) | Same user, no sandbox | Namespaced, no `PrivatePIDs` |
+|---|---|---|---|
+| `/run/credentials` | root-only directory (denied) | lists every unit's directory | denied |
+| `/run/credentials/strata-controller.service[/gitops-token]` | absent | readable (ACL `user:strata-controller:r-x`) | absent |
+| `/etc/strata/gitops-token` (source, root 0600) | denied | denied | denied |
+| `/proc/<pid>/root/run/credentials/…` of every visible process | absent (only its own processes are visible) | — | **readable** (the controller's) |
+| environment of every visible process | no secret | — | — |
+| every readable regular file < 1 MiB outside `/proc`, `/sys`, `/dev`, the store | no secret (token or git's header form) | the credential found | — |
+| `/var/lib/strata-controller` | readable (22 files), not writable | — | — |
+
+The controller reads its own copy (its mount namespace and user; hash
+compared). A positive control (a copy in the state directory) is found by
+the evaluator's search, so the search can detect it. Conclusion: the
+credential is **not readable by the evaluator**; that rests on its own
+mount namespace and `PrivatePIDs` (each negative control reads it without
+one of them), not on file permissions. No sandbox change was needed; the
+test fails if either is removed (the `READABLE` assertions) and the module
+comment now says so.
+
+**Residual risk (shared user, Important for merge, not closed):** the
+evaluator reads the controller's state directory (build journals,
+records, repository mirror; no credential found there), and would read
+any file the shared user may read in the future; a process of that user
+outside the sandbox reads the credential. A dedicated evaluator user
+would remove this; it needs the controller to hand the repository to a
+second identity (read access to the mirror, the cache directory, the
+nix-daemon socket), and stays recommended.
+
+### Verification
+
+| Command | Exit | Executed or from the store |
+|---|---|---|
+| `git diff --check` | 0 | executed |
+| `nix develop -c sh -c 'go clean -testcache && make fmt-check lint test test-race && statix check . && deadnix --fail .'` | 0 | executed (after the usage-text change; no Go source changed since): 66 package runs, none cached; lint 0 issues |
+| `nix build .#checks.x86_64-linux.nixos-eval-isolation` (development runs) | 1, then 0 | executed: the first runs exposed probe defects (`sed` missing from the probe's `PATH`, a directory read with `cat`, `find -size -1M` matching only empty files, a FIFO blocking `grep -r`, the probe's own environment counted as a leak), each corrected; the positive control guards against a silent probe |
+| `make nix-check-novm` | 0 | executed; it rebuilt the production package (`strata-0.1.0-dev`, its check phase running the Go tests) |
+| `make vm-test` (first run) | 2 | executed: `nixos-eval-isolation` failed closed (the search, then bounded by 90 s, didn't complete under the whole suite's load: "the search didn't complete"; no leak); the bound raised to 240 s and the search time reported |
+| `make vm-test` (second run, the full suite) | 0 | executed: 12 drivers rebuilt and passed (eval-isolation, gitops, host-build, host-build-prod, host-exec, host-plan, host-roots, lock-observation, networks, nix-attest, storage, vms); the other 5 from the store (identical derivations, passed in the first run); the credential search took 83 s under load |
+
+`nixos-gitops` passing shows the controller's Git fetch over ssh and its
+signature verification, and offline evaluation, unchanged. Only this table
+changed after the runs.
+
 ## Status (all increments)
 
 **Completed (evidence above):**
@@ -1631,4 +2621,9 @@ recorded result).
 | 5b-4 | **Implemented** (Increments 8–12): `nixexec` rows 1–8 with explicit operation policies, `BuildClient` mode (row 9 not offered), evaluation migrated with provenance (N48), source test G; journal; root lifecycle and recovery; planner, closure metadata and dry-run, N46 refusals (unit + VM, `nixos-host-plan`). N46, N48, N49 resolved; N47 fixed. Not connected to a build workflow (5b-6/5b-7) | — |
 | 5b-6 | **Implemented (Increments 13–14):** start gate, row 9 under `BuildClient`, monitor, T1 (Path A, Path B with B5), T2/T3, window, evidence commit, startup recovery (unit + VM `nixos-host-exec`). Decided in Increment 14: RS5 kept (build-root intents without `ROOT_CREATED` stay unresolved), empty build sets refused before the gate (N51, T4 unchanged), N50 verified and hardened | 5b-7 (no-op path, RS4, resolution); hardware (power loss) |
 | 5b-7 | **Implemented (Increment 15):** target epoch and generation, the §5.4 workflow with N53, the no-op path (output root, `NOOP`), resolution, recover-root (RS4 PASS), retention, `record.json`, startup recovery, API handlers and CLI (routes only in test builds), unit + VM `nixos-host-build`. **Reviewed (Increment 16):** the intermittent `nixos-host-exec` result explained (test-only fault-injection race, corrected); three review corrections; N53–N60 reviewed; N60 decided (kept; documentation only) | 5b-8 (API enablement, S1–S8, P1, P5); hardware (power loss) |
-| 5b-8 | not started | — |
+| 5b-8a | **Implemented (Increment 17):** runtime opt-in `strata.gitops.hostBuild.enable`, evaluator isolation (R2), production-package VM test, fault-injection capability report, fail-closed caller UID, audit fields, `expect.drvPath`; D6 designed | — |
+| 5b-8a hardening | **Implemented (Increment 20):** `--wait` requires the settlement contract (an older controller: a compatibility error), `--timeout`; root-release failure diagnostics and guidance; unit (mutation-checked) | merge (5b-8b, 5b-8c) |
+| 5b-8a pre-commit | **Done (Increment 21):** exit-code documentation corrected; evaluator credential isolation verified at runtime (VM, synthetic token, positive and negative controls); no sandbox change | merge (5b-8b, 5b-8c); dedicated evaluator user recommended |
+| 5b-8a follow-up | **Implemented (Increment 19):** completion contract: SUCCEEDED is the outcome, `rootRelease` the release after it, `--wait` until settled; unit (mutation-checked) + VM (full suite) | merge (5b-8b, 5b-8c) |
+| 5b-8a-D6 | **Implemented (Increment 18):** controller-owned resolve (client disconnect doesn't cancel it), `RESOLVE_INTERRUPTED` on shutdown, fresh-attempt retry with attempt numbers and numbered evidence files (fixes a pre-existing retry liveness defect); unit (mutation-checked) + VM | merge (5b-8b, 5b-8c) |
+| 5b-8b, 5b-8c | not started: VM merge tests (S1–S8, T-FOD-present, B5, J, K-derived); P1, P5 on hv-02 | merge |

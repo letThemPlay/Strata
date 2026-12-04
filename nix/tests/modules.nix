@@ -281,6 +281,14 @@ let
   gconf = gitops.config.strata.gitops.settings;
   gitopsFails = msg: g: hasFailure msg (gitopsWith g);
   attested = gitopsWith (sshGitops // { nixAttestation.enable = true; });
+  hostBuilt = gitopsWith (
+    sshGitops
+    // {
+      nixAttestation.enable = true;
+      hostBuild.enable = true;
+    }
+  );
+  evalSvc = gitops.config.systemd.services."strata-controller-eval@".serviceConfig;
   attestDaemon = attested.config.systemd.services.nix-daemon.serviceConfig;
   plainDaemon = gitops.config.systemd.services.nix-daemon.serviceConfig;
   strataHostBin = lib.getExe' attested.config.strata.package "strata-host";
@@ -717,24 +725,43 @@ let
           )).config.strata.gitops.settings;
       in
       s.autoApply == "safe" && s.keepDeployments == 50;
-    "gitops: host builds are configured only with the daemon attestation (5b-7)" =
+    "gitops: host builds are configured only with hostBuild.enable (5b-8a)" =
       let
-        h = attested.config.strata.gitops.settings.hostBuild;
-        n = attested.config.nix.package.out;
+        h = hostBuilt.config.strata.gitops.settings.hostBuild;
+        n = hostBuilt.config.nix.package.out;
+        svc = hostBuilt.config.systemd.services.strata-controller.serviceConfig;
       in
+      # Off by default, and the daemon attestation alone doesn't enable it.
       !(gconf ? hostBuild)
+      && !(attested.config.strata.gitops.settings ? hostBuild)
+      && !gitops.config.strata.gitops.hostBuild.enable
+      && failedAssertions hostBuilt == [ ]
       &&
         h == {
           nixClient = "${n}/bin/nix";
           nixPackage = "${n}";
-          systemctl = "${attested.config.systemd.package}/bin/systemctl";
+          systemctl = "${hostBuilt.config.systemd.package}/bin/systemctl";
         }
-      # The controller's sandbox is the same with host builds configured.
-      && attested.config.systemd.services.strata-controller.serviceConfig.ProtectProc == "invisible"
-      &&
-        attested.config.systemd.services.strata-controller.serviceConfig.SystemCallFilter
-        == gsvc.serviceConfig.SystemCallFilter
-      && attested.config.systemd.services.strata-controller.serviceConfig.CapabilityBoundingSet == "";
+      # The controller's sandbox is the same with host builds enabled.
+      && svc.ProtectProc == "invisible"
+      && svc.SystemCallFilter == gsvc.serviceConfig.SystemCallFilter
+      && svc.CapabilityBoundingSet == ""
+      && svc.RestrictAddressFamilies == gsvc.serviceConfig.RestrictAddressFamilies;
+    "gitops: hostBuild.enable requires the daemon attestation" =
+      gitopsFails "strata.gitops.hostBuild.enable requires strata.gitops.nixAttestation.enable"
+        (sshGitops // { hostBuild.enable = true; });
+    "gitops: hostBuild.enable requires gitops" =
+      hasFailure "strata.gitops.hostBuild.enable requires strata.gitops.enable"
+        (hostWith [
+          static
+          { strata.gitops.hostBuild.enable = true; }
+        ]);
+    "gitops: the evaluation service is isolated from Strata's sockets (R2)" =
+      evalSvc.InaccessiblePaths == [ "/run/strata" ]
+      && evalSvc.PrivatePIDs
+      && evalSvc.User == "strata-controller"
+      # The controller keeps its group (the agent authorises it by it).
+      && lib.elem "strata-operators" gitops.config.users.users.strata-controller.extraGroups;
     "gitops: the agent knows the controller" =
       lib.hasInfix "--controller-user strata-controller" gitops.config.systemd.services.strata-agent.serviceConfig.ExecStart
       && !(lib.hasInfix "--controller-user"

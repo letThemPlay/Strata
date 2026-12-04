@@ -263,6 +263,14 @@ type fakeExec struct {
 	err       error
 	establish bool
 	onRealize func() // called on entry (tests: a shutdown at this point)
+	// beforeRelease, if set, runs where hostexec releases a finished
+	// build's roots: after TERMINAL and STATE, before Release (tests: a
+	// pause, or a crash with runtime.Goexit).
+	beforeRelease func(j *buildjournal.Journal)
+	// onResolve, if set, runs on entry to Resolve with the operation's
+	// context (tests: an observation in progress). true: the attempt was
+	// interrupted, recorded as hostexec records it (RESOLVE_INTERRUPTED).
+	onResolve func(ctx context.Context) bool
 }
 
 func (x *fakeExec) Realize(ctx context.Context, j *buildjournal.Journal, plan *hostbuild.BuildPlan) (hostbuild.Classification, error) {
@@ -308,6 +316,9 @@ func (x *fakeExec) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 		}
 	}
 	if state != hostbuild.StateUncertain {
+		if x.beforeRelease != nil {
+			x.beforeRelease(j)
+		}
 		if _, err := x.roots.Release(j, hostroots.KindInput); err != nil {
 			return hostbuild.Classification{}, err
 		}
@@ -319,7 +330,11 @@ func (x *fakeExec) Recover(*buildjournal.Journal) (hostexec.RecoverResult, error
 	return hostexec.RecoverResult{Decision: hostexec.DecisionNone}, nil
 }
 
-func (x *fakeExec) Resolve(_ context.Context, j *buildjournal.Journal, _ *hostbuild.BuildPlan, uid int64) (hostexec.Resolution, error) {
+func (x *fakeExec) Resolve(ctx context.Context, j *buildjournal.Journal, _ *hostbuild.BuildPlan, uid int64) (hostexec.Resolution, error) {
+	if x.onResolve != nil && x.onResolve(ctx) {
+		_, _ = j.Append("RESOLVE_INTERRUPTED", "resolve", 1, map[string]any{"uid": uid, "reason": hostexec.InterruptedShutdown, "stage": "window", "observed": 1})
+		return hostexec.Resolution{}, &hostexec.ResolveError{Code: hostexec.ResolveInterrupted, Conditions: []string{"interrupted"}}
+	}
 	v := replay(j)
 	if v.terminalState != hostbuild.StateUncertain {
 		return hostexec.Resolution{}, &hostexec.ResolveError{Code: hostexec.ResolveNotUncertain, Conditions: []string{"not UNCERTAIN"}}
@@ -330,6 +345,9 @@ func (x *fakeExec) Resolve(_ context.Context, j *buildjournal.Journal, _ *hostbu
 	}
 	if _, err := j.Append("RESOLUTION", "resolve", 0, map[string]any{"uid": uid, "conclusion": "c", "sha256": "x"}); err != nil {
 		return hostexec.Resolution{}, err
+	}
+	if x.beforeRelease != nil {
+		x.beforeRelease(j)
 	}
 	rr, err := x.roots.Release(j, hostroots.KindInput, hostroots.KindBuild)
 	return hostexec.Resolution{Resolved: true, RootsReleased: rr.Complete}, err

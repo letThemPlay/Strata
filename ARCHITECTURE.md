@@ -209,7 +209,7 @@ Planned (not yet created):
 | Applying approved plans from Git (`strata config apply`, `--allow-delete`), deployment records and history (optional pruning), `autoApply = "safe"`, pin/unpin, adoption | **Implemented** (M3 slice 3b, experimental; ADR-0026) |
 | Host lifecycle architecture (operations, trust boundaries, eligibility, approvals, activation and boot recovery, crash recovery) | **Accepted design**, not implemented ([design](docs/architecture/host-lifecycle.md); ADR-0027; ADR-0028 to ADR-0031 proposed) |
 | Host evaluation, read-only: the target commit's NixOS system evaluated in the evaluation service (`kind: system`), configuration drift and boot state, `GET /api/v1/nodes`, `/api/v1/nodes/{node}/configuration[/evaluate]`, `strata host status/evaluate` | **Implemented** (M3 slice 5a, experimental; ADR-0028) |
-| Host builds, read-only (build records, GC roots, `strata host build/history/show`) | Planned (M3 slice 5b; ADR-0028) |
+| Host builds, without activation (build records, GC roots, `strata host build/history/show/resolve/recover-root`; off unless `strata.gitops.hostBuild.enable`) | **Implemented, not merged** (M3 slice 5b on `m3/host-build`, stages 5b-1 to 5b-8a, and 5b-8a-D6: resolve interruption; experimental; ADR-0028). Merge gates pending: VM merge tests (5b-8b) and hv-02 validation (5b-8c) |
 | Host deployment: manifest and revision, input fetching, host planner, privileged executor and approvals, activation with revert, persistence, reboot and boot recovery, health verification, generation rollback | Planned (M4, before storage and containers; ADR-0029 to ADR-0031) |
 | System and OCI containers, volume management | Planned (M4), through Incus ([ADR-0015](#adr-0015-incus-is-the-workload-backend)) |
 | REST API, auth, dashboard | Planned (M5) |
@@ -1343,6 +1343,32 @@ outcomes"). Host deployment comes first: storage declared through NixOS
   it fetches into its own mirror and evaluates with its own identity
   (ADR-0030). The trust anchor here (`trustedSigners` from the running
   system) is kept for host deployments.
+- **Update (M3 slice 5b-8a, evaluator isolation):** "reachable only by the
+  controller" held for the evaluation service's own socket, but not in the
+  other direction. Because the service runs as `strata-controller`, a
+  member of `strata-operators`, a VM test (`nixos-eval-isolation`) showed
+  it could call both the controller's and the agent's API (HTTP 200), and
+  the agent trusts that user as the controller for Git-managed VMs. Since
+  the evaluator processes repository content, its unit now hides
+  `/run/strata` (`InaccessiblePaths`) and has its own PID namespace
+  (`PrivatePIDs`): hiding the directory alone left the controller's
+  `/proc/<pid>/root/run/strata/…` reachable. The user keeps its group
+  membership, because the controller and the agent authorise callers by
+  the user database and the controller needs the agent. A dedicated
+  evaluator user would separate the identities as well, but needs a new
+  permission scheme for the controller's repository; it is not done.
+  Credentials (5b-8a, pre-commit check): the controller's Git credential
+  (`LoadCredential`) is not readable by the evaluator, as the VM test shows
+  with a synthetic token and a search of everything the evaluator can
+  read. That rests on two settings, not on file permissions: systemd's
+  ACL lets the controller's user read
+  `/run/credentials/strata-controller.service` on the host, so the same
+  user outside the evaluator's mount namespace reads it, and so does a
+  namespaced unit without `PrivatePIDs` (through the controller's
+  `/proc/<pid>/root`). The controller's state directory remains readable
+  (not writable) by the evaluator; that, and any future file readable by
+  the shared user, is the residual risk a dedicated evaluator user would
+  remove.
 
 ### ADR-0026: Applying plans from Git, and deployment records
 
@@ -1552,6 +1578,24 @@ outcomes"). Host deployment comes first: storage declared through NixOS
     untrusted user fails on them. The test registers each commit's
     derivations as root first. On hardware (hv-02) the evaluation
     service's exact setup instantiated the system without that.
+- **Implementation note (5b, build; 5b-8a, enablement):** builds are
+  implemented as designed in the
+  [host-build design addendum](docs/architecture/host-build-design-addendum.md)
+  (stages 5b-1 to 5b-8a), which refines this decision: the states are
+  `PENDING → VALIDATING → PLANNING → BUILDING → SUCCEEDED | FAILED |
+  UNCERTAIN` (a build whose completion can't be proven is UNCERTAIN, blocks
+  further builds and is resolved only from evidence; an interrupted
+  resolve is recorded as such and is never evidence; the outcome is final
+  when journaled, and the root release after it is a separately reported
+  stage, `rootRelease`); inputs and outputs
+  are protected by GC roots in the controller's state directory, and
+  retention keeps the build roots of the 3 most recent SUCCEEDED builds. The
+  API is off unless `strata.gitops.hostBuild.enable` is set. The
+  "`trusted-users`" consequence is enforced at runtime, not by a module
+  assertion: the nix-daemon configuration attestation, which every build
+  requires, is refused if `trusted-users` grants everyone, the controller
+  or one of its groups. This ADR stays Proposed until the 5b merge gates
+  (addendum §18, §20: 5b-8b, 5b-8c) are met.
 
 ### ADR-0029: Host manifest, revision and input fetching
 

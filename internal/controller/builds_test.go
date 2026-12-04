@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -69,15 +70,10 @@ func (clientOnly) Client(context.Context) (string, string, error) {
 }
 func (clientOnly) CheckValidity(context.Context, string) (bool, error) { return false, nil }
 
-// TestHostBuildRoutesDisabled: production builds don't serve the host
-// build routes before 5b-8 (§13.1 Enablement): 404, and the configuration
-// resource has no build fields.
-func TestHostBuildRoutesDisabled(t *testing.T) {
-	if HostBuildAPI() {
-		t.Skip("test build: the routes are enabled")
-	}
-	c, _, _ := hostController(t)
-	c.Builds = buildsFor(t, c)
+// buildRoutesAbsent: every host-build route is 404 (not registered) and
+// the configuration resource has no build fields.
+func buildRoutesAbsent(t *testing.T, c *Controller) {
+	t.Helper()
 	do := serveController(t, c)
 	for _, r := range [][2]string{
 		{http.MethodPost, "/api/v1/nodes/hv-01/builds"},
@@ -86,11 +82,41 @@ func TestHostBuildRoutesDisabled(t *testing.T) {
 		{http.MethodPost, "/api/v1/nodes/hv-01/builds/hb-20261201T120000Z-abcdef/resolve"},
 		{http.MethodPost, "/api/v1/nodes/hv-01/builds/hb-20261201T120000Z-abcdef/recover-root"},
 	} {
-		if code, _ := do(r[0], r[1]); code != http.StatusNotFound {
-			t.Errorf("%s %s: %d", r[0], r[1], code)
+		code, body := do(r[0], r[1])
+		// The mux's own 404 (no route), not the API's not_found.
+		if code != http.StatusNotFound || strings.Contains(body, "not_found") {
+			t.Errorf("%s %s: %d %s", r[0], r[1], code, body)
 		}
 	}
 	if code, body := do(http.MethodGet, "/api/v1/nodes/hv-01/configuration"); code != 200 || strings.Contains(body, "buildAdmission") {
 		t.Errorf("%d %s", code, body)
 	}
+}
+
+// TestHostBuildRoutesNotConfigured: without host builds in the
+// configuration (strata.gitops.hostBuild.enable unset), no build has the
+// host-build routes (§13.1 Enablement): 404, whatever the build tags.
+func TestHostBuildRoutesNotConfigured(t *testing.T) {
+	c, _, _ := hostController(t)
+	buildRoutesAbsent(t, c)
+}
+
+// TestHostBuildRoutesRecoveryFailed: configured, but startup recovery
+// fails: host builds are unavailable (fail closed), the routes aren't
+// registered, and the rest of the API is served.
+func TestHostBuildRoutesRecoveryFailed(t *testing.T) {
+	c, _, _ := hostController(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "builds"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.Builds = &buildctl.Manager{
+		Dir: dir, Source: c.BuildSource(), Nix: clientOnly{},
+		Roots: &hostroots.Manager{StateDir: dir, AutoDir: dir, UID: os.Getuid()},
+	}
+	c.recoverBuilds(t.Context())
+	if c.Builds != nil {
+		t.Fatal("a failed recovery left host builds available")
+	}
+	buildRoutesAbsent(t, c)
 }

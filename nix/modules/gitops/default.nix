@@ -35,10 +35,10 @@ let
     sshKey = "gitops-ssh-key";
   }
   // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; }
-  # Host builds (PR 5b stage 5b-7) need the attested nix-daemon: the client
-  # the controller runs and verifies, and what the attestation reader
-  # checks. The host-build API itself is enabled only in stage 5b-8.
-  // lib.optionalAttrs g.nixAttestation.enable {
+  # Host builds (design addendum §13.1, stage 5b-8a): written only with
+  # strata.gitops.hostBuild.enable (./host-build.nix). The controller serves
+  # the host-build API only with this section, after its startup recovery.
+  // lib.optionalAttrs g.hostBuild.enable {
     hostBuild = {
       nixClient = "${config.nix.package.out}/bin/nix";
       nixPackage = "${config.nix.package.out}";
@@ -48,7 +48,10 @@ let
   controllerConfig = pkgs.writeText "strata-controller.json" (builtins.toJSON g.settings);
 in
 {
-  imports = [ ./nix-attest.nix ];
+  imports = [
+    ./nix-attest.nix
+    ./host-build.nix
+  ];
 
   options.strata.gitops = {
     enable = lib.mkEnableOption "the Strata controller: declarative workloads from a Git repository";
@@ -168,7 +171,10 @@ in
     users.users.strata-controller = {
       isSystemUser = true;
       group = "strata-controller";
-      # Reaches the agent's API socket.
+      # Reaches the agent's API socket. (The agent and the controller
+      # authorise callers by this membership in the user database, so the
+      # evaluation service, which runs as the same user, is isolated by its
+      # sandbox instead: R2, below.)
       extraGroups = [ "strata-operators" ];
       home = "/var/lib/strata-controller";
     };
@@ -239,6 +245,22 @@ in
           MemoryMax = "4G";
           TasksMax = 64;
 
+          # Isolated from Strata's privileged local APIs (5b-8a, R2): it
+          # processes repository content, but runs as the controller's user,
+          # which the controller and the agent authorise. So it must not
+          # reach their sockets, nor start further evaluations through its
+          # own: /run/strata is hidden (its connection is an inherited file
+          # descriptor; nothing there is opened), and its own PID namespace
+          # hides the controller's processes, whose /proc/<pid>/root would
+          # otherwise lead back to /run/strata and to the controller's
+          # credentials (/run/credentials/strata-controller.service, which
+          # systemd's ACL lets this user read on the host; in this unit's
+          # own mount namespace it is absent), and which it could signal.
+          # Both are checked at runtime by nixos-eval-isolation. The
+          # controller's state directory stays readable (same user; read
+          # only here): a dedicated evaluator user would separate it.
+          InaccessiblePaths = [ "/run/strata" ];
+          PrivatePIDs = true;
           PrivateNetwork = true;
           IPAddressDeny = "any";
           # The nix-daemon socket only.

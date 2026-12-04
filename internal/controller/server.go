@@ -86,7 +86,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		hc := s.Controller.HostStatus()
-		if hostBuildAPI && s.Controller.Builds != nil {
+		if s.Controller.Builds != nil {
 			st := s.Controller.Builds.Status()
 			hc.Build = &BuildStatus{Current: st.Current, LastSucceeded: st.LastSucceeded}
 			hc.BuildAdmission = &st.Admission
@@ -102,7 +102,11 @@ func (s *Server) Handler() http.Handler {
 		ev, err := s.Controller.EvaluateHost(uid) //nolint:contextcheck // The evaluation outlives the request.
 		respond(w, http.StatusAccepted, ev, err)
 	})
-	if hostBuildAPI && s.Controller.Builds != nil {
+	// Host builds (design addendum §13.1 "Enablement", stage 5b-8a): the
+	// routes exist only if the configuration enables host builds
+	// (strata.gitops.hostBuild.enable) and their startup recovery
+	// completed (run.go sets Builds to nil otherwise). Not configured: 404.
+	if s.Controller.Builds != nil {
 		s.buildRoutes(mux)
 	}
 	return s.authorize(mux)
@@ -163,7 +167,17 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 		uid, ok := api.CallerUID(r)
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		defer func(ctx context.Context) {
-			s.log().InfoContext(ctx, "audit", "uid", uid, "method", r.Method, "path", r.URL.Path, "status", rec.code)
+			attrs := []any{"uid", uid, "method", r.Method, "path", r.URL.Path, "status", rec.code}
+			// Host-build requests (§13.1): the refusal or error code, and
+			// the ID of a build created by this request. Never a request
+			// body, Nix output or other internal detail.
+			if rec.auditCode != "" {
+				attrs = append(attrs, "code", rec.auditCode)
+			}
+			if rec.build != "" {
+				attrs = append(attrs, "build", rec.build)
+			}
+			s.log().InfoContext(ctx, "audit", attrs...)
 		}(r.Context())
 		var err error
 		switch {
@@ -190,6 +204,24 @@ func (s *Server) log() *slog.Logger {
 type statusRecorder struct {
 	http.ResponseWriter
 	code int
+	// auditCode and build are optional audit fields (auditNote).
+	auditCode, build string
+}
+
+// auditNote adds a field to the request's audit line: "code" (a refusal or
+// error code) or "build" (the build a request created). No-op on a
+// writer that isn't the audit middleware's.
+func auditNote(w http.ResponseWriter, key, value string) {
+	rec, ok := w.(*statusRecorder)
+	if !ok {
+		return
+	}
+	switch key {
+	case "code":
+		rec.auditCode = value
+	case "build":
+		rec.build = value
+	}
 }
 
 func (r *statusRecorder) WriteHeader(code int) {

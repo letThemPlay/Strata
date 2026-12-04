@@ -34,7 +34,7 @@ in
   options.strata.gitops.nixAttestation = {
     enable = lib.mkEnableOption ''
       the nix-daemon configuration attestation (experimental, PR 5b; read
-      by host builds, which are not enabled yet)
+      by host builds, strata.gitops.hostBuild.enable)
     '';
     directory = lib.mkOption {
       type = lib.types.str;

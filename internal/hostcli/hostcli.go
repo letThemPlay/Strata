@@ -46,10 +46,18 @@ Commands:
   evaluate [--no-wait]      Evaluate the NixOS system of the commit the
                             controller targets (the branch head, or the pinned
                             commit). Builds and activates nothing.
-  build [--wait]            Build the evaluated system (no activation). Without
+  build [--wait [--timeout D]]
+                            Build the evaluated system (no activation). Without
                             --wait, exit 0 means only "accepted (PENDING)".
-                            With --wait: exit 0 SUCCEEDED, 1 FAILED, 3
-                            UNCERTAIN, 2 if waiting stopped.
+                            With --wait (until settled: the outcome, then its
+                            root release): exit 0 SUCCEEDED, 1 FAILED, 3
+                            UNCERTAIN, 2 if waiting stopped. The exit code is
+                            the outcome; see "Root release" (--json:
+                            rootRelease) for the release. --timeout D (e.g.
+                            10m) stops waiting after D (exit 2): never a
+                            build result; the build continues. Exit 1 is
+                            also a refused or failed request (no build
+                            created); 2 also an invalid invocation.
   history [--limit N]       Builds, newest first (read-only)
   show ID                   One build's record (read-only)
   resolve ID                Resolve an UNCERTAIN build (it stays UNCERTAIN)
@@ -57,7 +65,8 @@ Commands:
 
 Options: --json, --node NODE, --socket PATH.
 Strata can evaluate and build host configurations but does not deploy them
-yet; host builds are enabled with stage 5b-8.
+yet: a build never activates, switches or reboots anything. Host builds
+need strata.gitops.hostBuild.enable in the host's NixOS configuration.
 `
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {

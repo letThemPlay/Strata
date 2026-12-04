@@ -1,8 +1,9 @@
 package hostcli
 
 // `strata host build | history | show | resolve | recover-root` (design
-// addendum §13.3). Until stage 5b-8 the controller doesn't serve these
-// routes (404): the CLI then says host builds aren't enabled.
+// addendum §13.3). A controller without host builds configured
+// (strata.gitops.hostBuild.enable) doesn't serve these routes (404): the
+// CLI then says host builds aren't enabled.
 
 import (
 	"bytes"
@@ -34,7 +35,7 @@ const (
 )
 
 // NotEnabled is printed when the controller doesn't serve host builds.
-const NotEnabled = "host builds aren't enabled on this controller (they arrive with stage 5b-8); nothing was started"
+const NotEnabled = "host builds aren't enabled on this controller: the host-build API is off unless the host's NixOS configuration sets strata.gitops.hostBuild.enable (if it is set, the controller's startup recovery of host builds failed: see journalctl -u strata-controller). Nothing was started"
 
 var (
 	buildIDPattern      = regexp.MustCompile(`^hb-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$`)
@@ -99,6 +100,7 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) e
 type buildArgs struct {
 	json, wait bool
 	limit      int
+	timeout    time.Duration
 	socket     string
 	node       string
 	pos        []string
@@ -129,6 +131,14 @@ func parseBuildArgs(args []string) (buildArgs, error) {
 			a.json = true
 		case "wait":
 			a.wait = true
+		case "timeout":
+			var v string
+			if v, err = val(); err == nil {
+				a.timeout, err = time.ParseDuration(v)
+				if err == nil && a.timeout <= 0 {
+					err = fmt.Errorf("--timeout must be positive")
+				}
+			}
 		case "limit":
 			var v string
 			if v, err = val(); err == nil {
@@ -162,7 +172,7 @@ func runBuild(ctx context.Context, cmd string, args []string, stdout, stderr io.
 	if err == nil && len(a.pos) != want {
 		err = fmt.Errorf("expected %d argument(s)", want)
 	}
-	if err == nil && (a.wait && cmd != "build" || a.limit < 1 || a.limit > 100) {
+	if err == nil && (a.wait && cmd != "build" || a.timeout > 0 && !a.wait || a.limit < 1 || a.limit > 100) {
 		err = errors.New("invalid options")
 	}
 	if err != nil {
@@ -221,7 +231,7 @@ func runBuild(ctx context.Context, cmd string, args []string, stdout, stderr io.
 		if !a.json {
 			_, _ = fmt.Fprintf(stdout, "Build %s accepted (PENDING); waiting for its outcome...\n", s.ID)
 		}
-		return waitBuild(ctx, c, base, s.ID, a.json, stdout, stderr)
+		return waitBuild(ctx, c, base, s.ID, a.json, a.timeout, stdout, stderr)
 	case "history":
 		var list struct {
 			Builds []buildctl.Summary `json:"builds"`
@@ -282,24 +292,66 @@ func runBuild(ctx context.Context, cmd string, args []string, stdout, stderr io.
 	return cli.ExitUsage
 }
 
-// waitBuild polls until the build is terminal: exit 0 only for SUCCEEDED,
-// 1 for FAILED, 3 for UNCERTAIN, 2 if waiting stops (§13.3).
-func waitBuild(ctx context.Context, c *client, base, id string, asJSON bool, stdout, stderr io.Writer) int {
-	stopped := func() int {
-		_, _ = fmt.Fprintf(stderr, "stopped waiting; build %s continues; its outcome is unknown to this command\n", id)
+// waitBuild polls until the build's operation is settled (the record's
+// settled field, derived by the controller: terminal and its root release
+// not pending; Increment 19): exit 0 only for SUCCEEDED, 1 for FAILED, 3
+// for UNCERTAIN, 2 if waiting stops (§13.3). The exit code is the build's
+// outcome; the root release is printed (and in --json), and "incomplete"
+// is said, never hidden.
+//
+// Waiting stops (exit 2, the build continues, nothing is changed) on: a
+// reply without the settlement contract (an older controller: a
+// compatibility error, never a guess from the state alone) or a malformed
+// one; a connection or server error; the timeout (if set); an interrupt;
+// or a root release that can't progress in this controller run (its
+// diagnostic: failed, uncertain, awaiting-recovery), with its guidance.
+func waitBuild(ctx context.Context, c *client, base, id string, asJSON bool, timeout time.Duration, stdout, stderr io.Writer) int {
+	parent := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var last *buildctl.Record
+	stopped := func(why string) int {
+		switch {
+		case last == nil:
+			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s continues; its outcome is unknown to this command\n", why, id)
+		case last.RootRelease == buildctl.RootReleasePending:
+			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s is %s, its root release was still pending; not settled. It continues: strata host show %s\n", why, id, last.State, id)
+		default:
+			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s is %s and continues: strata host show %s\n", why, id, last.State, id)
+		}
 		return ExitStopped
 	}
-	for {
-		var r buildctl.Record
-		if err := c.call(ctx, http.MethodGet, base+"/"+id, nil, &r); err != nil {
-			return stopped()
+	why := func(err error) string {
+		switch {
+		case timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil:
+			return "timed out after " + timeout.String() + ": not a build result"
+		case parent.Err() != nil:
+			return "interrupted"
+		case err != nil:
+			return err.Error()
 		}
-		switch r.State {
-		case hostbuild.StateSucceeded, hostbuild.StateFailed, hostbuild.StateUncertain:
+		return "stopped"
+	}
+	for {
+		var raw json.RawMessage
+		if err := c.call(ctx, http.MethodGet, base+"/"+id, nil, &raw); err != nil {
+			return stopped(why(err))
+		}
+		r, err := decodeWaitRecord(raw)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "strata host build: %v\n", err)
+			return stopped("incompatible or malformed reply")
+		}
+		last = &r
+		if r.Settled {
 			if asJSON {
 				_ = printJSON(stdout, r)
 			} else {
 				printRecord(stdout, r)
+				_, _ = fmt.Fprintln(stdout, resultLine(r))
 			}
 			switch r.State {
 			case hostbuild.StateSucceeded:
@@ -309,12 +361,67 @@ func waitBuild(ctx context.Context, c *client, base, id string, asJSON bool, std
 			}
 			return ExitUncertain
 		}
+		if d := r.RootReleaseDiagnostic; d != nil && d.Condition != buildctl.ReleaseRunning && d.Condition != buildctl.ReleaseIncomplete {
+			// The outcome is known; its release can't progress in this
+			// controller run: waiting longer can't settle it.
+			if asJSON {
+				_ = printJSON(stdout, r)
+			} else {
+				printRecord(stdout, r)
+			}
+			return stopped("the root release can't progress in this controller run: " + d.Condition)
+		}
 		select {
 		case <-ctx.Done():
-			return stopped()
+			return stopped(why(nil))
 		case <-time.After(c.poll):
 		}
 	}
+}
+
+// ErrPreSettlement is returned when the controller's build record has no
+// settled field: the controller predates the settlement contract.
+var ErrPreSettlement = errors.New("the controller's build record has no \"settled\" field: the controller predates the settlement contract --wait needs " +
+	"(a build's outcome, then its root release). The CLI and the controller come from the same Strata package: restart the controller " +
+	"after an upgrade (systemctl restart strata-controller). strata host show works meanwhile")
+
+// decodeWaitRecord decodes a record for --wait, requiring the settlement
+// contract: settled present and a JSON boolean. Nothing is guessed.
+func decodeWaitRecord(raw []byte) (buildctl.Record, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return buildctl.Record{}, fmt.Errorf("malformed reply: %w", err)
+	}
+	settled, ok := fields["settled"]
+	switch {
+	case !ok:
+		return buildctl.Record{}, ErrPreSettlement
+	case string(settled) != "true" && string(settled) != "false":
+		return buildctl.Record{}, fmt.Errorf("malformed reply: \"settled\" is not a boolean (%.40s)", settled)
+	}
+	var r buildctl.Record
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return buildctl.Record{}, fmt.Errorf("malformed reply: %w", err)
+	}
+	return r, nil
+}
+
+// resultLine is --wait's last line: the outcome and the root release, so
+// that an incomplete release never reads as a plain success. The exit code
+// is the outcome only.
+func resultLine(r buildctl.Record) string {
+	state := r.State
+	if r.Resolved {
+		state += " (resolved)"
+	}
+	switch r.RootRelease {
+	case buildctl.RootReleaseIncomplete:
+		return "Result: " + state + ", but its root release is INCOMPLETE: some roots are still held " +
+			"(retried at the next controller start); the exit code reports the build outcome only."
+	case buildctl.RootReleaseWithheld:
+		return "Result: " + state + "; every root is withheld until the build is resolved (strata host resolve " + r.ID + ")."
+	}
+	return "Result: " + state + "; root release " + r.RootRelease + "."
 }
 
 func printRecord(w io.Writer, r buildctl.Record) {
@@ -328,6 +435,23 @@ func printRecord(w io.Writer, r buildctl.Record) {
 		state += ", resolved"
 	}
 	p("State:        %s\n", state)
+	switch r.RootRelease {
+	case buildctl.RootReleasePending:
+		p("Root release: pending (the outcome is final; the release isn't journaled complete)\n")
+	case buildctl.RootReleaseIncomplete:
+		p("Root release: incomplete: some roots couldn't be removed and are still held (retried at the next controller start)\n")
+	case buildctl.RootReleaseComplete:
+		p("Root release: complete\n")
+	case buildctl.RootReleaseWithheld:
+		p("Root release: withheld (every root is kept until the build is resolved)\n")
+	}
+	if d := r.RootReleaseDiagnostic; d != nil {
+		p("Release:      %s", d.Condition)
+		if d.Error != "" {
+			p(" (this controller run's error at %s: %s)", d.ErrorAt.Format(time.RFC3339), d.Error)
+		}
+		p("\n              %s\n", d.Guidance)
+	}
 	if r.Refusal != nil {
 		p("Refused:      %s: %s\n", r.Refusal.Code, r.Refusal.Reason)
 	}
@@ -374,6 +498,15 @@ func printRecord(w io.Writer, r buildctl.Record) {
 	}
 	if res := r.Resolution; res != nil {
 		p("Resolution:   %s (roots released: %v)\n", res.Conclusion, res.RootsReleased)
+	}
+	if a := r.LastResolve; a != nil && a.Outcome != buildctl.ResolveResolved {
+		switch a.Outcome {
+		case buildctl.ResolveInterrupted:
+			p("Last resolve: attempt %d interrupted (%s, %s) at %s: nothing was established; resolve again\n",
+				a.Attempt, a.Reason, a.Stage, a.At.Format(time.RFC3339))
+		default:
+			p("Last resolve: attempt %d refused at %s: %s\n", a.Attempt, a.At.Format(time.RFC3339), strings.Join(a.Observations, "; "))
+		}
 	}
 	if r.Note != "" {
 		p("Note:         %s\n", r.Note)

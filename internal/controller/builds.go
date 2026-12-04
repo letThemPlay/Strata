@@ -1,10 +1,9 @@
 package controller
 
-// Host builds (design addendum §13; stage 5b-7): the controller's side of
-// internal/buildctl. The build workflow, resolution and recover-root are
-// implemented; the API routes are registered only in builds made with the
-// test-only `faultinject` tag (hostBuildAPI), so production keeps
-// returning 404 until stage 5b-8 (§13.1 "Enablement", §20).
+// Host builds (design addendum §13): the controller's side of
+// internal/buildctl. The API routes are registered only when the
+// configuration enables host builds and their startup recovery completed
+// (§13.1 "Enablement", stage 5b-8a).
 
 import (
 	"bytes"
@@ -67,10 +66,6 @@ func (b buildSource) FinalCheck(ctx context.Context, want buildctl.Target, fn fu
 // BuildSource returns the controller as buildctl's Source.
 func (c *Controller) BuildSource() buildctl.Source { return buildSource{c: c} }
 
-// HostBuildAPI reports whether this build registers the host-build routes
-// (test builds only before 5b-8).
-func HostBuildAPI() bool { return hostBuildAPI }
-
 // buildError maps buildctl errors to HTTP replies (§13.1 Errors: the
 // refusal code in `code`).
 func buildError(err error) (int, string) {
@@ -78,6 +73,16 @@ func buildError(err error) (int, string) {
 	switch {
 	case errors.As(err, &r) && r.Code == "invalid":
 		return 400, r.Code
+	case errors.As(err, &r) && (r.Code == buildctl.CodeInterrupted || r.Code == buildctl.CodeUnavailable):
+		// A controller shutdown (D6): interrupted (RESOLVE_INTERRUPTED,
+		// nothing established) or not accepted. Retry after the restart.
+		return 503, r.Code
+	case errors.Is(err, buildctl.ErrDetached):
+		// The request ended before its resolve did (client disconnect):
+		// the resolve continues; this reply is for the audit line.
+		return 503, "detached"
+	case errors.Is(err, buildctl.ErrNotAccepted):
+		return 503, "not-accepted"
 	case errors.As(err, &r):
 		return 409, r.Code
 	case errors.Is(err, buildctl.ErrNotFound), errors.Is(err, ErrUnknownNode):

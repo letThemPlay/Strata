@@ -3,6 +3,7 @@ package hostexec
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -153,6 +154,10 @@ const (
 
 // windowInput is what the window needs.
 type windowInput struct {
+	// Ctx, if set, interrupts the window (a resolve's controller
+	// shutdown, D6): checked before every observation. Nil (the
+	// realization window): never interrupted.
+	Ctx      context.Context //nolint:containedctx // an input of one call
 	Observer Observer
 	MainPID  int
 	SelfExit bool
@@ -167,11 +172,15 @@ type windowInput struct {
 // stopping at the first observation in which all three are established,
 // or after Bound. Every observation is returned; the last is the
 // termination evidence. A timeout is "not established", never success.
-// The caller holds nixGate exclusively.
-func observeWindow(in windowInput) []hostbuild.Observation {
+// The caller holds nixGate exclusively. interrupted reports that Ctx
+// ended the window before it completed (neither all established nor the
+// bound reached): its observations are incomplete and never evidence.
+func observeWindow(in windowInput) (out []hostbuild.Observation, interrupted bool) {
 	start := in.Now()
-	var out []hostbuild.Observation
 	for {
+		if in.Ctx != nil && in.Ctx.Err() != nil {
+			return out, true
+		}
 		var t2, t3 hostbuild.Condition
 		if in.SelfExit {
 			t2 = hostbuild.Condition{Established: true, Reason: ReasonSelfExit}
@@ -184,10 +193,10 @@ func observeWindow(in windowInput) []hostbuild.Observation {
 		o := hostbuild.Observation{At: in.Now().UTC(), T2: &t2, T3: &t3, T4: &t4}
 		out = append(out, o)
 		if t2.Established && t3.Established && t4.Established {
-			return out
+			return out, false
 		}
 		if in.Now().Sub(start)+in.Interval > in.Bound {
-			return out
+			return out, false
 		}
 		in.Sleep(in.Interval)
 	}

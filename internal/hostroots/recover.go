@@ -62,7 +62,13 @@ type replayed struct {
 }
 
 func (m *Manager) replay(j *buildjournal.Journal) *replayed {
-	r := &replayed{links: map[string]*linkState{}, state: hostbuild.StatePending, corrupt: j.Corrupt()}
+	return m.replayRecords(j.Corrupt(), j.Records())
+}
+
+// replayRecords replays recs, a snapshot of a journal whose corruption
+// reason is corrupt.
+func (m *Manager) replayRecords(corrupt string, recs []buildjournal.Record) *replayed {
+	r := &replayed{links: map[string]*linkState{}, state: hostbuild.StatePending, corrupt: corrupt}
 	get := func(l string) *linkState {
 		s := r.links[l]
 		if s == nil {
@@ -72,7 +78,7 @@ func (m *Manager) replay(j *buildjournal.Journal) *replayed {
 		}
 		return s
 	}
-	for _, rec := range j.Records() {
+	for _, rec := range recs {
 		switch rec.Type {
 		case "STATE":
 			if !r.terminal {
@@ -189,11 +195,18 @@ type Report struct {
 
 // Status reports the build from its journal (no filesystem or Nix access).
 func (m *Manager) Status(j *buildjournal.Journal) (Report, error) {
+	return m.StatusOf(j, j.Records())
+}
+
+// StatusOf is Status over recs, one snapshot of j's records (j.Records()),
+// so that a caller can derive everything it reports from the same
+// snapshot.
+func (m *Manager) StatusOf(j *buildjournal.Journal, recs []buildjournal.Record) (Report, error) {
 	id, err := buildID(j)
 	if err != nil {
 		return Report{}, err
 	}
-	r := m.replay(j)
+	r := m.replayRecords(j.Corrupt(), recs)
 	rep := Report{
 		ID: id, Corrupt: r.corrupt, State: r.state, Terminal: r.terminal, Outcome: r.outcome,
 		Realization: r.realizationStep(), Resolution: r.resolution, Roots: []RootReport{},

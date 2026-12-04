@@ -905,6 +905,11 @@ func (c *Controller) Run(ctx context.Context) {
 		c.Sync(ctx)
 		select {
 		case <-ctx.Done():
+			if c.Builds != nil {
+				// Host builds first: no resolve is accepted after this,
+				// and every accepted one is waited for (D6).
+				c.Builds.Shutdown()
+			}
 			c.Wait()
 			return
 		case <-t.C:

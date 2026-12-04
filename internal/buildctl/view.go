@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/letthemplay/Strata/internal/buildjournal"
 	"github.com/letthemplay/Strata/internal/hostbuild"
@@ -44,6 +45,7 @@ type Record struct {
 	Class        *hostbuild.Classification `json:"classification,omitempty"`
 	RootReports  []hostroots.RootReport    `json:"rootReports"`
 	Resolution   *ResolutionView           `json:"resolution,omitempty"`
+	LastResolve  *ResolveAttemptView       `json:"lastResolve,omitempty"`
 	Note         string                    `json:"note,omitempty"`
 	JournalHead  *JournalHead              `json:"journalHead,omitempty"`
 	JournalError string                    `json:"journalCorrupt,omitempty"`
@@ -84,6 +86,46 @@ type ResolutionView struct {
 	RootsReleased bool   `json:"rootsReleased"`
 }
 
+// ResolveAttemptView is the latest resolve attempt that ended with a
+// record (D6): resolved (RESOLUTION), refused (RESOLVE_REFUSED: the
+// observation completed and the conditions were not established) or
+// interrupted (RESOLVE_INTERRUPTED: a controller shutdown, the observation
+// incomplete; never evidence). A killed attempt leaves no record.
+type ResolveAttemptView struct {
+	Outcome      string    `json:"outcome"`
+	Attempt      int64     `json:"attempt"`
+	Seq          int64     `json:"seq"`
+	At           time.Time `json:"at"`
+	UID          int64     `json:"uid"`
+	Reason       string    `json:"reason,omitempty"`
+	Stage        string    `json:"stage,omitempty"`
+	Observations []string  `json:"observations,omitempty"`
+}
+
+// Resolve attempt outcomes (ResolveAttemptView).
+const (
+	ResolveResolved    = "resolved"
+	ResolveRefused     = "refused"
+	ResolveInterrupted = "interrupted"
+)
+
+func resolveAttempt(r *buildjournal.Record) *ResolveAttemptView {
+	if r == nil {
+		return nil
+	}
+	uid, _ := r.Payload["uid"].(int64)
+	a := &ResolveAttemptView{Attempt: r.Attempt, Seq: r.Seq, At: time.Unix(0, r.At).UTC(), UID: uid}
+	switch r.Type {
+	case "RESOLUTION":
+		a.Outcome = ResolveResolved
+	case "RESOLVE_REFUSED":
+		a.Outcome, a.Observations = ResolveRefused, r.Strs("observations")
+	default:
+		a.Outcome, a.Reason, a.Stage = ResolveInterrupted, r.Str("reason"), r.Str("stage")
+	}
+	return a
+}
+
 // JournalHead is the last record.
 type JournalHead struct {
 	Seq  int64  `json:"seq"`
@@ -95,13 +137,22 @@ func (m *Manager) summary(j *buildjournal.Journal) (Summary, error) {
 	return r.Summary, err
 }
 
-// record derives the record from the journal and committed files only.
+// record derives the record from one snapshot of the journal's records
+// and committed files only.
 func (m *Manager) record(j *buildjournal.Journal) (Record, error) {
+	return m.recordOf(j, j.Records())
+}
+
+// recordOf derives the record from recs, one snapshot of j's records:
+// state, outcome, root reports, rootRelease and settled all come from it,
+// so no record mixes journal states (Increment 19 review). On any error
+// nothing is returned (never a settled record).
+func (m *Manager) recordOf(j *buildjournal.Journal, recs []buildjournal.Record) (Record, error) {
 	reg, err := j.Registration()
 	if err != nil {
 		return Record{}, fmt.Errorf("registration: %w", err)
 	}
-	v := replay(j)
+	v := replayRecords(recs)
 	r := Record{Summary: Summary{
 		ID: reg.BuildID, State: v.state, Outcome: v.outcome, Resolved: v.resolution != nil,
 		OutPath: reg.OutPath, CreatedAt: v.createdAt, CompletedAt: v.completedAt,
@@ -145,13 +196,17 @@ func (m *Manager) record(j *buildjournal.Journal) (Record, error) {
 		n, _ := v.noop.Payload["n"].(int64)
 		r.Evidence = &EvidenceView{Kind: "noop", N: n, Sha256: v.noop.Str("sha256")}
 	}
-	if rep, err := m.Roots.Status(j); err == nil {
-		r.RootReports = rep.Roots
+	rep, err := m.Roots.StatusOf(j, recs)
+	if err != nil {
+		return Record{}, fmt.Errorf("root status: %w", err)
 	}
+	r.RootReports = rep.Roots
 	if r.RootReports == nil {
 		r.RootReports = []hostroots.RootReport{}
 	}
 	r.Roots = rootsSummary(r.RootReports)
+	r.RootRelease = v.rootRelease(r.RootReports)
+	r.LastResolve = resolveAttempt(v.lastResolve)
 	if v.resolution != nil {
 		r.Resolution = &ResolutionView{Conclusion: v.resolution.Str("conclusion"), Sha256: v.resolution.Str("sha256"), RootsReleased: v.resolvedReleased}
 	}
@@ -165,8 +220,11 @@ func (m *Manager) record(j *buildjournal.Journal) (Record, error) {
 	}
 	if c := j.Corrupt(); c != "" {
 		r.JournalError, r.State = c, "UNCERTAIN"
+		r.RootRelease = RootReleaseWithheld // nothing is released for a corrupt journal
 		r.Note = "journal-corrupt: treated as unresolved UNCERTAIN; it blocks admission (§12.3)"
 	}
+	r.Settled = settled(r.State, r.RootRelease)
+	r.pendingIntent = len(v.pendingLinks) > 0
 	return r, nil
 }
 
@@ -193,11 +251,14 @@ func (m *Manager) Show(id string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	r, err := m.record(j)
+	liveBefore := m.liveOf(id)
+	recs := j.Records() // one snapshot: the record and its head
+	r, err := m.recordOf(j, recs)
 	if err != nil {
 		return r, err
 	}
-	if recs := j.Records(); len(recs) > 0 {
+	diagnose(&r.Summary, liveBefore, m.liveOf(id))
+	if len(recs) > 0 {
 		last := recs[len(recs)-1]
 		r.JournalHead = &JournalHead{Seq: last.Seq, Hash: last.Hash}
 	}
@@ -229,10 +290,12 @@ func (m *Manager) List(limit int, before string) ([]Summary, string, error) {
 			next = out[len(out)-1].ID
 			break
 		}
+		liveBefore := m.liveOf(id)
 		s, err := m.summary(j)
 		if err != nil {
 			s = Summary{ID: id, State: "UNCERTAIN", Outcome: "unreadable"}
 		}
+		diagnose(&s, liveBefore, m.liveOf(id))
 		out = append(out, s)
 	}
 	return out, next, nil

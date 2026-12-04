@@ -258,6 +258,8 @@ plans (M3; experimental). See [configuration from Git](gitops.md).
 | `strata.gitops.evalTimeout` | 10–3600 | `300` | Seconds one evaluation may take. |
 | `strata.gitops.autoApply` | `"none"` or `"safe"` | `"none"` | `"safe"`: apply plans without approval when they restart, delete or restore nothing and have no item that cannot be applied. Others still wait for approval. |
 | `strata.gitops.keepDeployments` | null or positive integer | `null` | Keep only this many finished deployment records (the newest); `null` keeps all. Records awaiting approval or in progress are never removed. |
+| `strata.gitops.nixAttestation.enable` | bool | `false` | Publish the nix-daemon configuration attestation (experimental) that host builds check before every build. Requires `strata.gitops.enable` and `nix.enable`. |
+| `strata.gitops.hostBuild.enable` | bool | `false` | Serve the controller's host-build API (`strata host build`, `history`, `show`, `resolve`, `recover-root`; experimental, not merged): build the host's NixOS system for the current target **without activating it**. Requires `strata.gitops.enable` and `strata.gitops.nixAttestation.enable`. Off: the routes don't exist (404) and the CLI names this option. See [host configuration](host-deployment.md#building). |
 
 ## Disk
 

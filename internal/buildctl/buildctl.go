@@ -90,6 +90,7 @@ type Roots interface {
 	Verify(ctx context.Context, link, path string) error
 	Release(j *buildjournal.Journal, kinds ...string) (hostroots.ReleaseResult, error)
 	Status(j *buildjournal.Journal) (hostroots.Report, error)
+	StatusOf(j *buildjournal.Journal, recs []buildjournal.Record) (hostroots.Report, error)
 	BuildStatus(j *buildjournal.Journal) (hostbuild.BuildStatus, error)
 	Admission(journals []*buildjournal.Journal) (hostbuild.Admission, error)
 	Recover(ctx context.Context, j *buildjournal.Journal) (hostroots.Report, error)
@@ -142,6 +143,22 @@ type Manager struct {
 	journals map[string]*buildjournal.Journal
 	base     context.Context //nolint:containedctx // builds run in the controller's context
 	running  sync.WaitGroup
+
+	// Resolve acceptance and shutdown (accept, Shutdown): acceptMu orders
+	// registering a resolve in resolves against closing.
+	acceptMu sync.Mutex
+	closing  bool
+	resolves sync.WaitGroup
+	// diagMu (a leaf) guards lives: per build, what this controller run
+	// knows beyond the journal (diag.go).
+	diagMu sync.Mutex
+	lives  map[string]*live
+
+	// inAccept, afterAccept and afterClose, if set (tests), run inside
+	// accept after the registration (acceptMu held), after an accepted
+	// resolve's acceptance (before it starts) and in Shutdown after its
+	// transition.
+	inAccept, afterAccept, afterClose func()
 }
 
 // Refusal is a refused request: its code (§13.1, §13.2) and reason.
@@ -203,8 +220,12 @@ func (m *Manager) at(point string) {
 
 func (m *Manager) buildsDir() string { return filepath.Join(m.Dir, "builds") }
 
-// Wait waits for running builds (shutdown, tests).
-func (m *Manager) Wait() { m.running.Wait() }
+// Wait waits for accepted resolves and running builds (tests; the
+// controller's shutdown uses Shutdown).
+func (m *Manager) Wait() {
+	m.resolves.Wait()
+	m.running.Wait()
+}
 
 // journal returns the open journal of build id.
 func (m *Manager) journal(id string) (*buildjournal.Journal, error) {
@@ -320,6 +341,32 @@ type Summary struct {
 	CreatedAt   time.Time `json:"createdAt"`
 	CompletedAt time.Time `json:"completedAt,omitzero"`
 	Roots       string    `json:"roots"`
+	// RootRelease is the root release after the outcome (Increment 19):
+	// withheld | pending | incomplete | complete; absent before TERMINAL.
+	// SUCCEEDED is the build's outcome; the release is a separate stage.
+	RootRelease string `json:"rootRelease,omitempty"`
+	// Settled: the operation is finished (settled). Derived with state and
+	// rootRelease from one journal snapshot; the one completion condition
+	// (strata host build --wait waits for it).
+	Settled bool `json:"settled"`
+	// RootReleaseDiagnostic, while rootRelease is pending or incomplete:
+	// what this controller run knows beyond the journal (diag.go). Not in
+	// record.json.
+	RootReleaseDiagnostic *ReleaseDiagnostic `json:"rootReleaseDiagnostic,omitempty"`
+
+	pendingIntent bool // ROOTS_RELEASE_INTENT without ROOTS_RELEASED (this snapshot)
+}
+
+// settled is the completion condition: the state is terminal and the root
+// release is not pending (complete, incomplete, or withheld: an unresolved
+// UNCERTAIN build, or a corrupt journal). A resolved UNCERTAIN build whose
+// release is pending is not settled.
+func settled(state, rootRelease string) bool {
+	switch state {
+	case hostbuild.StateSucceeded, hostbuild.StateFailed, hostbuild.StateUncertain:
+		return rootRelease != "" && rootRelease != RootReleasePending
+	}
+	return false
 }
 
 // Create admits a new build and starts its workflow (§13.2 POST builds).
@@ -374,6 +421,7 @@ func (m *Manager) Create(ctx context.Context, uid int64, expect *Expect) (Summar
 	if m.journals == nil {
 		m.journals = map[string]*buildjournal.Journal{}
 	}
+	end := m.begin(id) // running from before the build is visible
 	m.journals[id] = j
 	m.materialize(j)
 	s, _ := m.summary(j) // PENDING: before the workflow starts
@@ -382,15 +430,19 @@ func (m *Manager) Create(ctx context.Context, uid int64, expect *Expect) (Summar
 		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
 	}
 	m.running.Add(1)
-	go m.run(base, j, t, ev)
+	go m.run(base, j, t, ev, end)
 	return s, nil
 }
 
 // run is one build's workflow; a refusal ends it FAILED with the refusal
 // code. On shutdown before BUILDING, nothing more is written: startup
 // recovery settles it (FAILED interrupted-before-build).
-func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev Evaluation) {
+//
+// end marks the build's operation ended (diag.go); it runs before the wait
+// group's Done, so nothing waiting for the build sees it still running.
+func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev Evaluation, end func()) {
 	defer m.running.Done()
+	defer end()
 	defer m.materialize(j)
 	err := m.workflow(ctx, j, t, ev)
 	if err == nil {
@@ -403,6 +455,9 @@ func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev
 	}
 	m.log().WarnContext(ctx, "host build refused or failed", "build", id, "error", err)
 	if v := replay(j); v.terminal || v.gate {
+		if v.terminal {
+			m.releaseFailed(ctx, j, err)
+		}
 		return // realization (or the no-op commit) decided the outcome
 	}
 	code := codeOf(err)
@@ -411,7 +466,24 @@ func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev
 	}
 	if ferr := m.fail(j, code, err.Error()); ferr != nil {
 		m.log().ErrorContext(ctx, "host build: recording the refusal failed", "build", id, "error", ferr)
+		if replay(j).terminal {
+			m.releaseFailed(ctx, j, ferr)
+		}
 	}
+}
+
+// releaseFailed: after the outcome was journaled, the build's remaining
+// records or its root release failed in this run. Nothing more is tried
+// live (the journal may be what failed): its roots stay as they are and
+// startup recovery completes the release. Reported (diag.go) and logged.
+func (m *Manager) releaseFailed(ctx context.Context, j *buildjournal.Journal, err error) {
+	id := filepath.Base(j.Dir())
+	if r, rerr := m.record(j); rerr == nil && r.RootRelease == RootReleaseComplete {
+		return // the release completed; the error came after it
+	}
+	m.noteReleaseError(id, err)
+	m.log().ErrorContext(ctx, "host build root release failed: its roots are kept; startup recovery retries",
+		"build", id, "error", truncate(err.Error(), MaxDiagnosticError))
 }
 
 // fail ends a build that never started realization: STATE → FAILED,

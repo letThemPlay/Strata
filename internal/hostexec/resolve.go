@@ -5,7 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,12 +29,25 @@ import (
 // with the observations, classification and roots unchanged. The build
 // stays UNCERTAIN (resolved) and never becomes SUCCEEDED. A reboot, a
 // restart or a valid output alone never resolves anything.
+//
+// Interruption (D6, stage 5b-8a-D6): ctx is the operation's context, which
+// only a controller shutdown cancels (never a client disconnect). Cancelled
+// before the evidence is complete (before or during the window, or before
+// T5 answered), the attempt ends with RESOLVE_INTERRUPTED: an incomplete
+// observation, never evidence, never a refusal. Only RESOLUTION, appended
+// after the evidence file is durable, precedes a release of roots.
 
 // Resolve refusal codes (§13.2).
 const (
 	ResolveNotUncertain   = "not-uncertain"
 	ResolveNotEstablished = "not-established"
+	// ResolveInterrupted: interrupted by a controller shutdown before its
+	// evidence was complete (RESOLVE_INTERRUPTED).
+	ResolveInterrupted = "interrupted"
 )
+
+// InterruptedShutdown is the reason of RESOLVE_INTERRUPTED.
+const InterruptedShutdown = "controller-shutdown"
 
 // ResolveBound is D9's resolve wait (600 s).
 const ResolveBound = 600 * time.Second
@@ -76,6 +93,9 @@ type resolveView struct {
 	terminalState string
 	resolution    *buildjournal.Record
 	released      bool // ROOTS_RELEASED after RESOLUTION
+	// attempts counts the ended, unresolved attempts (RESOLVE_REFUSED,
+	// RESOLVE_INTERRUPTED): the next attempt's number is attempts+1.
+	attempts int64
 }
 
 func viewResolve(j *buildjournal.Journal) resolveView {
@@ -87,6 +107,8 @@ func viewResolve(j *buildjournal.Journal) resolveView {
 		case "RESOLUTION":
 			rc := r
 			v.resolution = &rc
+		case "RESOLVE_REFUSED", "RESOLVE_INTERRUPTED":
+			v.attempts++
 		case "ROOTS_RELEASED":
 			if v.resolution != nil {
 				v.released = true
@@ -137,6 +159,24 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 		return Resolution{}, &ResolveError{Code: ResolveNotEstablished, Conditions: []string{"the build's plan is unavailable or not the registered build's"}}
 	}
 
+	// A new attempt: everything below is observed afresh; nothing of an
+	// earlier attempt is read (its observations were never evidence).
+	attempt := v.attempts + 1
+	interrupted := func(stage string, n int) (Resolution, error) {
+		if _, err := j.Append("RESOLVE_INTERRUPTED", "resolve", attempt, map[string]any{
+			"uid": uid, "reason": InterruptedShutdown, "stage": stage, "observed": n,
+		}); err != nil {
+			return Resolution{}, fmt.Errorf("journaling RESOLVE_INTERRUPTED: %w", err)
+		}
+		return Resolution{}, &ResolveError{Code: ResolveInterrupted, Conditions: []string{
+			"interrupted by a controller shutdown (" + stage + ") before the evidence was complete: nothing was established; " +
+				"the build stays UNCERTAIN with its roots; resolve it again",
+		}}
+	}
+	if ctx.Err() != nil {
+		return interrupted("before-observation", 0)
+	}
+
 	// T1.
 	var conds []string
 	ev := ResolutionEvidence{Schema: ResolutionSchema, UID: uid, At: x.now().UTC()}
@@ -167,12 +207,16 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 	if err != nil {
 		return Resolution{}, err //nolint:wrapcheck // the gate describes it
 	}
-	ev.Observations = observeWindow(windowInput{
-		Observer: x.Observer, MainPID: mainPID, Locks: plannedLocks(plan), Now: x.now, Sleep: x.sleep,
+	obs, cut := observeWindow(windowInput{
+		Ctx: ctx, Observer: x.Observer, MainPID: mainPID, Locks: plannedLocks(plan), Now: x.now, Sleep: x.sleepCtx(ctx),
 		Interval: or(x.WindowInterval, WindowInterval), Bound: or(x.ResolveBound, ResolveBound),
 	})
 	release()
 	faultpoint.Hit("resolve-after-window")
+	if cut {
+		return interrupted("window", len(obs))
+	}
+	ev.Observations = obs
 	last := ev.Observations[len(ev.Observations)-1]
 	for _, c := range []struct {
 		name string
@@ -187,10 +231,17 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 		conds = append(conds, "T2/T3: the daemon's main PID is unknown")
 	}
 
-	// T5 only after T1–T4.
+	// T5 only after T1–T4, and only if not interrupted: T5 not answered
+	// is incomplete evidence (RESOLVE_INTERRUPTED), never "T5 unknown".
 	if len(conds) == 0 {
+		if ctx.Err() != nil {
+			return interrupted("before-t5", len(obs))
+		}
 		checked := x.now().UTC()
 		valid, err := x.Nix.CheckValidity(ctx, reg.OutPath)
+		if err != nil && ctx.Err() != nil {
+			return interrupted("t5", len(obs))
+		}
 		if err != nil {
 			conds = append(conds, "T5: validity of "+reg.OutPath+": "+err.Error())
 		} else {
@@ -198,7 +249,7 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 		}
 	}
 	if len(conds) > 0 {
-		if _, err := j.Append("RESOLVE_REFUSED", "resolve", 0, map[string]any{
+		if _, err := j.Append("RESOLVE_REFUSED", "resolve", attempt, map[string]any{
 			"uid": uid, "observations": truncateAll(conds, 512),
 		}); err != nil {
 			return Resolution{}, fmt.Errorf("journaling RESOLVE_REFUSED: %w", err)
@@ -216,12 +267,16 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 	if err != nil {
 		return Resolution{}, fmt.Errorf("encoding the resolution: %w", err)
 	}
-	if err := writeImmutable(j.Dir(), "resolution", 1, data); err != nil {
+	// The first unused number: a stopped attempt may have left an
+	// uncommitted file (never read, never evidence); it is kept.
+	n := freeNumber(j.Dir(), "resolution")
+	if err := writeImmutable(j.Dir(), "resolution", n, data); err != nil {
 		return Resolution{}, err
 	}
 	sum := sha256.Sum256(data)
-	if _, err := j.Append("RESOLUTION", "resolve", 0, map[string]any{
-		"uid": uid, "conclusion": ev.Conclusion, "sha256": hex.EncodeToString(sum[:]),
+	// The commit point: the only record after which roots are released.
+	if _, err := j.Append("RESOLUTION", "resolve", attempt, map[string]any{
+		"uid": uid, "conclusion": ev.Conclusion, "sha256": hex.EncodeToString(sum[:]), "n": n,
 	}); err != nil {
 		return Resolution{}, fmt.Errorf("journaling RESOLUTION: %w", err)
 	}
@@ -235,6 +290,36 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 	}
 	res.RootsReleased = rr.Complete
 	return res, nil
+}
+
+// freeNumber is the first n ≥ 1 with neither <sub>/<n>.json nor its
+// temporary file present.
+func freeNumber(dir, sub string) int {
+	for n := 1; ; n++ {
+		name := filepath.Join(dir, sub, strconv.Itoa(n)+".json")
+		_, err1 := os.Lstat(name)
+		_, err2 := os.Lstat(name + ".tmp")
+		if errors.Is(err1, os.ErrNotExist) && errors.Is(err2, os.ErrNotExist) {
+			return n
+		}
+	}
+}
+
+// sleepCtx is the window's sleep for a resolve: cancelled by ctx, so a
+// shutdown stops the window within one observation. Tests' Sleep (a fake
+// clock) is used as is.
+func (x *Executor) sleepCtx(ctx context.Context) func(time.Duration) {
+	if x.Sleep != nil {
+		return x.Sleep
+	}
+	return func(d time.Duration) {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
 }
 
 func truncateAll(s []string, n int) []string {

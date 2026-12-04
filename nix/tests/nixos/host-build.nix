@@ -1,10 +1,14 @@
-# NixOS VM test: host builds through the controller (PR 5b stage 5b-7,
-# design addendum §3, §5.4, §9.3, §9.4, §11.6, §11.8, §12, §13).
+# NixOS VM test: host builds through the controller (PR 5b stages 5b-7 and
+# 5b-8a, design addendum §3, §5.4, §9.3, §9.4, §11.6, §11.8, §12, §13).
 #
-# The controller and CLI are built with the test-only `faultinject` tag,
-# which is also what registers the host-build API routes before stage 5b-8
-# (§13.1 Enablement); production builds don't serve them (unit test
-# TestHostBuildRoutesDisabled).
+# The host-build API is enabled by strata.gitops.hostBuild.enable (§13.1
+# Enablement). Two checks share this file:
+# - nixos-host-build: the controller and CLI built with the test-only
+#   `faultinject` tag, for the crash and pause scenarios;
+# - nixos-host-build-prod (production = true): the actual production
+#   package (no tag), without fault scenarios; it shows the fault points
+#   are inert and that a second node with only the daemon attestation
+#   (hostBuild.enable unset) serves no host-build route.
 #
 # hv01 serves its own configuration repository over ssh (localhost). The
 # repository's flake has no inputs but a static busybox (a locked path
@@ -12,12 +16,17 @@
 # is a tiny derivation, so real builds run offline in the VM through the
 # production evaluation, planning, root, start-gate and realization code.
 # It is not a NixOS system and nothing is activated.
-{ self, pkgs }:
+{
+  self,
+  pkgs,
+  production ? false,
+}:
 let
   inherit (pkgs) lib;
   keys = import (pkgs.path + "/nixos/tests/ssh-keys.nix") pkgs;
   system = pkgs.stdenv.hostPlatform.system;
   bb = pkgs.pkgsStatic.busybox;
+  strataProd = self.packages.${system}.strata;
   strataTest = pkgs.buildGoModule {
     pname = "strata-test";
     inherit (self.packages.${system}.strata) src version;
@@ -33,6 +42,18 @@ let
     doCheck = false;
     meta.mainProgram = "strata";
   };
+  # A build that keeps a nix-daemon worker (and its builder) running, so
+  # the resolve window's idle rule (T2/T3) stays unestablished while a test
+  # interrupts or detaches the resolve (D6). Never completes; stopped by the
+  # test. builtins.storePath gives the builder its context (sandbox).
+  busyDrv = pkgs.writeText "hb-busy.nix" ''
+    derivation {
+      name = "hb-busy";
+      system = "${system}";
+      builder = (builtins.storePath "${bb}") + "/bin/sh";
+      args = [ "-c" "exec ${bb}/bin/sleep 900" ];
+    }
+  '';
   signerPublic =
     lib.concatStringsSep " " (lib.take 2 (lib.splitString " " keys.snakeOilEd25519PublicKey))
     + " alice";
@@ -55,7 +76,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "strata-host-build";
+  name = if production then "strata-host-build-prod" else "strata-host-build";
 
   nodes.hv01 =
     { lib, ... }:
@@ -115,7 +136,7 @@ pkgs.testers.runNixOSTest {
       };
       strata = {
         enable = true;
-        package = strataTest;
+        package = if production then strataProd else strataTest;
         node.id = "hv01";
         agent.enable = true;
         compute.enable = true;
@@ -127,9 +148,43 @@ pkgs.testers.runNixOSTest {
           trustedSigners = [ signerPublic ];
           interval = 3600;
           nixAttestation.enable = true;
+          hostBuild.enable = true;
         };
       };
     };
+  # Production variant only: the daemon attestation without
+  # hostBuild.enable (no host-build routes).
+  imports = lib.optional production {
+    nodes.off =
+      { lib, ... }:
+      {
+        imports = [ self.nixosModules.default ];
+        environment.systemPackages = [ pkgs.curl ];
+        nix.settings.substituters = lib.mkForce [ ];
+        virtualisation.memorySize = 1536;
+        networking.interfaces.eth1 = {
+          ipv4.addresses = lib.mkForce [ ];
+          ipv6.addresses = lib.mkForce [ ];
+        };
+        users.users.operator = {
+          isNormalUser = true;
+          extraGroups = [ "strata-operators" ];
+        };
+        strata = {
+          enable = true;
+          package = strataProd;
+          node.id = "off";
+          agent.enable = true;
+          compute.enable = true;
+          gitops = {
+            enable = true;
+            repository = "https://git.invalid/off.git";
+            trustedSigners = [ signerPublic ];
+            nixAttestation.enable = true;
+          };
+        };
+      };
+  };
 
   testScript = ''
     import json, shlex, time
@@ -257,7 +312,16 @@ pkgs.testers.runNixOSTest {
         link = f"{STATE}/gcroots/builds/{b1['id']}"
         assert hv.succeed(f"readlink {link}").strip() == out1
         assert f"{link} -> {out1}" in hv.succeed(f"nix-store --query --roots {out1}")
-        assert all(r["state"] == "released" for r in roots(b1, "input")), b1["rootReports"]
+        # Increment 19: SUCCEEDED is the outcome; the root release is its
+        # own stage, and --wait returns only once the operation is settled
+        # (terminal, root release not pending). So here: complete, every
+        # input root released, the release journaled after the outcome.
+        assert b1["rootRelease"] == "complete", b1["rootRelease"]
+        assert roots(b1, "input") and all(r["state"] == "released" for r in roots(b1, "input")), b1["rootReports"]
+        for r in roots(b1, "input"):
+            hv.fail(f"test -e {r['link']}")
+        assert ts.index("TERMINAL") < ts.index("ROOTS_RELEASE_INTENT") < ts.index("ROOTS_RELEASED"), ts
+        assert "Root release: complete" in ok(f"host show {b1['id']}")
         assert b1["plan"]["buildSet"] == 2 and b1["dryRun"]["equalsB"], b1
 
     with subtest("no-op: the same target again is SUCCEEDED already-present without any build client"):
@@ -274,6 +338,7 @@ pkgs.testers.runNixOSTest {
         assert len(out) == 1 and out[0]["state"] == "created" and out[0]["path"] == out1, out
         assert f"{STATE}/gcroots/builds/{b2['id']} -> {out1}" in hv.succeed(f"nix-store --query --roots {out1}")
         assert "nothing was built" in ok(f"host show {b2['id']}")
+        assert b2["rootRelease"] == "complete", b2["rootRelease"]
 
     with subtest("target change: a new commit needs its own evaluation; the generation moves"):
         v2 = commit("b")
@@ -287,6 +352,8 @@ pkgs.testers.runNixOSTest {
         assert b3["identity"]["targetEpoch"] == ident["targetEpoch"]
         print("RESULT generations:", ident["targetGeneration"], b3["identity"]["targetGeneration"])
 
+  ''
+  + lib.optionalString (!production) ''
     with subtest("daemon restarted during root registration: no ROOT_CREATED, intent unresolved, refused-configuration; RS4"):
         v3 = commit("c")
         sync_and_evaluate()
@@ -341,7 +408,7 @@ pkgs.testers.runNixOSTest {
         assert r["state"] == "FAILED" and r["outcome"] == "interrupted-before-build" and "GATE" not in ts, ts
         assert not [x for x in r["rootReports"] if x["state"] == "created"], r["rootReports"]
 
-    with subtest("controller killed during realization: UNCERTAIN, admission blocked, resolve reopens it"):
+    with subtest("controller killed during realization: UNCERTAIN, admission blocked"):
         restart(fault="gate-after-released-record")
         sync_and_evaluate()
         st, out = strata("host build")
@@ -359,18 +426,196 @@ pkgs.testers.runNixOSTest {
         # A resolve of a non-UNCERTAIN build is refused.
         st, out = strata(f"host resolve {b1['id']}")
         assert st == 1 and "not-uncertain" in out, out
-        for _ in range(30):
-            st, out = strata(f"host resolve {bid}")
-            if st == 0:
-                break
-            print("resolve refused (retrying):", out.strip())
-            time.sleep(2)
-        print("RESULT resolve:", st, out.strip())
-        assert st == 0 and "stays UNCERTAIN" in out, out
+        uncertain_bid = bid
+
+    def busy_start():
+        """A daemon build that keeps the daemon busy (T2/T3 not established)."""
+        hv.succeed("systemd-run --collect --unit=hb-busy /run/current-system/sw/bin/nix-build --no-out-link ${busyDrv}")
+        # Anchored: the builder's own command line, never this shell's.
+        hv.wait_until_succeeds("pgrep -f '^${bb}/bin/sleep 900'", timeout=60)
+
+    def busy_stop():
+        # --collect, and reset-failed: the name is reusable (a killed
+        # nix-build exits non-zero).
+        hv.succeed("systemctl stop hb-busy; systemctl reset-failed hb-busy 2>/dev/null || true")
+        hv.wait_until_fails("pgrep -f '^${bb}/bin/sleep 900'", timeout=60)
+
+    def resolve_bg(bid, name):
+        """POST resolve as root from a transient unit (stopping the unit is the
+        client's disconnect); code and body in /tmp/<name>.*"""
+        cmd = (f"${pkgs.curl}/bin/curl -s -o /tmp/{name}.body -w '%{{http_code}}' --max-time 900"
+               f" --unix-socket /run/strata/controller.sock -X POST -d '{{}}'"
+               f" http://c/api/v1/nodes/hv01/builds/{bid}/resolve > /tmp/{name}.code")
+        hv.succeed(f"systemd-run --unit={name} /bin/sh -c {shlex.quote(cmd)}")
+
+    def accepted(bid):
+        """Acceptance log lines of bid's resolves (the acceptance boundary:
+        logged after the resolve is registered, before it starts)."""
+        return int(hv.succeed(
+            f"journalctl -u {UNIT} -o cat | grep -F 'host build resolve accepted' | grep -c -F {bid} || true").strip())
+
+    def wait_accepted(bid, before):
+        hv.wait_until_succeeds(
+            f"test $(journalctl -u {UNIT} -o cat | grep -F 'host build resolve accepted' | grep -c -F {bid}) -gt {before}",
+            timeout=60)
+
+    def controller_quiet():
+        """The controller's cgroup is exactly its main process and no other
+        process runs as its user (no startup sync's git or ssh, no
+        evaluation): what Path B's B3 and B5 observe is stable."""
+        cg = hv.succeed(f"systemctl show -p ControlGroup --value {UNIT}").strip()
+        hv.wait_until_succeeds(
+            f"main=$(systemctl show -p MainPID --value {UNIT});"
+            f" test \"$(cat /sys/fs/cgroup{cg}/cgroup.procs)\" = \"$main\""
+            " && test \"$(pgrep -u strata-controller)\" = \"$main\"", timeout=120)
+
+    def resolve_records(bid):
+        return [r for r in records(bid) if r["type"] in ("RESOLVE_REFUSED", "RESOLVE_INTERRUPTED", "RESOLUTION")]
+
+    def wait_outcome(bid, n0, timeout=120):
+        end = time.time() + timeout
+        while len(resolve_records(bid)) == n0 and time.time() < end:
+            time.sleep(1)
+        return resolve_records(bid)[n0:]
+
+    def protected(r):
+        assert r["state"] == "UNCERTAIN" and not r["resolved"] and "resolution" not in r, r
+        assert [x for x in r["rootReports"] if x["state"] == "created"], r["rootReports"]
+        assert not [x for x in r["rootReports"] if x["state"] == "released"], r["rootReports"]
+
+    def audit_lines():
+        return [json.loads(l) for l in hv.succeed(f"journalctl -u {UNIT} -o cat | grep -F '\"msg\":\"audit\"' | grep -F /resolve || true").splitlines()]
+
+    with subtest("D6: controller shutdown during the resolve window → RESOLVE_INTERRUPTED; roots kept; admission blocked"):
+        bid = uncertain_bid
+        busy_start()
+        n0 = len(resolve_records(bid))
+        a0 = accepted(bid)
+        resolve_bg(bid, "d6-shutdown")
+        wait_accepted(bid, a0)
+        # Accepted and observing: a second resolve is busy (it never starts).
+        st, out = strata(f"host resolve {bid}")
+        assert st == 1 and "busy" in out, out
+        assert len(resolve_records(bid)) == n0
+        t0 = time.time()
+        hv.succeed(f"systemctl stop {UNIT}")
+        stop_s = time.time() - t0
+        print(f"RESULT d6 shutdown: controller stopped in {stop_s:.1f}s")
+        assert stop_s < 30, stop_s
+        hv.wait_until_succeeds("test -s /tmp/d6-shutdown.code", timeout=30)
+        code = hv.succeed("cat /tmp/d6-shutdown.code").strip()
+        body = hv.succeed("cat /tmp/d6-shutdown.body")
+        print("RESULT d6 shutdown reply:", code, body.strip())
+        assert code == "503" and json.loads(body)["code"] == "interrupted", (code, body)
+        assert json.loads(body)["error"].count("interrupted:") == 1, body
+        rr = resolve_records(bid)[n0:]
+        assert [r["type"] for r in rr] == ["RESOLVE_INTERRUPTED"], rr
+        p = rr[0]["payload"]
+        assert p["reason"] == "controller-shutdown" and p["stage"] == "window" and p["observed"] >= 1 and p["uid"] == 0, p
+        assert "RESOLUTION" not in types(bid)
+        audit = audit_lines()[-1]
+        assert audit["status"] == 503 and audit["code"] == "interrupted" and audit["uid"] == 0, audit
+        restart()
         r = show(bid)
-        assert r["state"] == "UNCERTAIN" and r["resolved"] and r["resolution"]["rootsReleased"], r
+        protected(r)
+        assert r["lastResolve"]["outcome"] == "interrupted" and r["lastResolve"]["attempt"] == rr[0]["attempt"], r["lastResolve"]
+        a = admission()
+        assert a["state"] == "blocked" and a["blockingBuild"] == bid, a
+
+    with subtest("D6: client disconnect after acceptance, T1 not established → the resolve continues; RESOLVE_REFUSED (fail closed)"):
+        bid = uncertain_bid
+        controller_quiet()
+        # A process left in the controller's cgroup (what B3 guards against):
+        # T1 (Path B) is deterministically not established.
+        cg = hv.succeed(f"systemctl show -p ControlGroup --value {UNIT}").strip()
+        hv.succeed("systemd-run --unit=d6-stray --property=Type=exec ${bb}/bin/sleep 901")
+        stray = hv.succeed("systemctl show -p MainPID --value d6-stray").strip()
+        hv.succeed(f"echo {stray} > /sys/fs/cgroup{cg}/cgroup.procs")
+        n0 = len(resolve_records(bid))
+        a0 = accepted(bid)
+        resolve_bg(bid, "d6-refuse")
+        wait_accepted(bid, a0)
+        hv.succeed("systemctl stop d6-refuse")  # the client disconnects after acceptance
+        hv.wait_until_succeeds(f"journalctl -u {UNIT} -o cat | grep -F '\"code\":\"detached\"' | grep -F -q {bid}", timeout=30)
+        st, out = strata(f"host resolve {bid}")
+        assert st == 1 and "busy" in out, out
+        protected(show(bid))
+        assert len(resolve_records(bid)) == n0, "an outcome before the resolve ended"
+        busy_stop()
+        rr = wait_outcome(bid, n0)
+        print("RESULT d6 detached refused:", [(r["type"], r["attempt"], r["payload"]) for r in rr])
+        assert len(rr) == 1 and rr[0]["type"] == "RESOLVE_REFUSED", rr
+        assert any("B3" in o for o in rr[0]["payload"]["observations"]), rr
+        hv.succeed(f"kill {stray}")
+        r = show(bid)
+        protected(r)
+        assert r["lastResolve"]["outcome"] == "refused", r["lastResolve"]
+        assert admission()["state"] == "blocked"
+
+    with subtest("D6: client disconnect after acceptance, stable evidence → the resolve continues to RESOLUTION; roots released only after it"):
+        bid = uncertain_bid
+        busy_start()
+        controller_quiet()
+        n0 = len(resolve_records(bid))
+        t0 = len(records(bid))
+        a0 = accepted(bid)
+        resolve_bg(bid, "d6-success")
+        wait_accepted(bid, a0)
+        hv.succeed("systemctl stop d6-success")  # the client disconnects after acceptance
+        hv.wait_until_succeeds(f"journalctl -u {UNIT} -o cat | grep -F '\"code\":\"detached\"' | grep -F {bid} | wc -l | grep -qx 2", timeout=30)
+        # The resolve continues in the controller: busy, nothing recorded,
+        # the roots protected, admission still blocked.
+        st, out = strata(f"host resolve {bid}")
+        assert st == 1 and "busy" in out, out
+        protected(show(bid))
+        assert admission()["state"] == "blocked"
+        assert len(records(bid)) == t0, "recorded before the resolve ended"
+        busy_stop()  # the daemon goes idle: T2–T4 established
+        rr = wait_outcome(bid, n0)
+        print("RESULT d6 detached resolved:", [(r["type"], r["attempt"]) for r in rr])
+        assert [r["type"] for r in rr] == ["RESOLUTION"], rr
+        hv.wait_until_succeeds(f"grep -q ROOTS_RELEASED {STATE}/builds/{bid}/journal", timeout=60)
+        new = [x["type"] for x in records(bid)[t0:]]
+        print("RESULT d6 detached records:", new)
+        assert new == ["RESOLUTION", "ROOTS_RELEASE_INTENT", "ROOTS_RELEASED"], new
         ts = types(bid)
-        assert ts.index("RESOLUTION") < ts.index("ROOTS_RELEASED"), ts
+        assert ts.index("RESOLVE_INTERRUPTED") < ts.index("RESOLVE_REFUSED") < ts.index("RESOLUTION") < ts.index("ROOTS_RELEASED"), ts
+        assert ts.count("RESOLUTION") == 1, ts
+        res = rr[0]
+        assert res["attempt"] == resolve_records(bid)[n0 - 1]["attempt"] + 1 and res["payload"]["uid"] == 0, res
+        n = res["payload"]["n"]
+        got = hv.succeed(f"sha256sum {STATE}/builds/{bid}/resolution/{n}.json").split()[0]
+        assert got == res["payload"]["sha256"], (got, res["payload"])
+        r = show(bid)
+        print("RESULT d6 resolved record:", r["state"], r["resolved"], r["roots"], r["lastResolve"])
+        assert r["state"] == "UNCERTAIN" and r["resolved"] and r["resolution"]["rootsReleased"], r
+        assert r["lastResolve"]["outcome"] == "resolved", r["lastResolve"]
+        assert not [x for x in r["rootReports"] if x["state"] == "created" and x["kind"] in ("input", "build")], r["rootReports"]
+        assert admission()["state"] == "open"
+
+    with subtest("killed after the outcome, before the root release: SUCCEEDED; startup recovery releases (Increment 19)"):
+        restart(fault="exec-after-terminal")
+        commit("t19")
+        sync_and_evaluate()
+        st, out = strata("host build")
+        bid = out.split()[1]
+        hv.wait_until_succeeds(f"grep -q TERMINAL {STATE}/builds/{bid}/journal", timeout=120)
+        restart()
+        r = show(bid)
+        rec = records(bid)
+        ts = [x["type"] for x in rec]
+        t = ts.index("TERMINAL")
+        print("RESULT killed after TERMINAL:", r["state"], r["outcome"], r["rootRelease"], ts[t:])
+        assert r["state"] == "SUCCEEDED" and r["outcome"] == "built" and r["rootRelease"] == "complete", r
+        # The live executor writes STATE right after TERMINAL; it was killed
+        # before: the release was startup recovery's, once.
+        assert "STATE" not in ts[t + 1:], ts[t:]
+        assert ts.count("ROOTS_RELEASE_INTENT") == 1 and ts.count("ROOTS_RELEASED") == 1, ts
+        assert t < ts.index("ROOTS_RELEASE_INTENT") < ts.index("ROOTS_RELEASED"), ts
+        assert roots(r, "input") and all(x["state"] == "released" for x in roots(r, "input")), r["rootReports"]
+        for x in roots(r, "input"):
+            hv.fail(f"test -e {x['link']}")
+        assert [x["state"] for x in roots(r, "build")] == ["created"], r["rootReports"]
         assert admission()["state"] == "open"
 
     with subtest("no-op committed, crash before TERMINAL: completed at startup from the committed evidence"):
@@ -389,6 +634,51 @@ pkgs.testers.runNixOSTest {
         st, out = strata("config unpin")
         assert "strata.ir" in out or st == 0, out
 
+  ''
+  + lib.optionalString production ''
+    with subtest("production package: no fault injection compiled in"):
+        exe = hv.succeed(f"readlink -f /proc/{controller_pid()}/exe").strip()
+        print("RESULT controller executable:", exe)
+        assert exe.startswith("${strataProd}/"), exe
+        for b in (exe, "${strataProd}/bin/strata"):
+            v = json.loads(hv.succeed(f"{b} version --json"))
+            print("RESULT version:", b, v)
+            assert v["faultInjection"] is False, v
+
+    with subtest("production package: STRATA_FAULTPOINT has no effect (kill and pause actions)"):
+        restart(fault="buildctl-after-final-check")
+        sync_and_evaluate()
+        pid = controller_pid()
+        st, b4, out = build_wait()
+        assert st == 0 and b4["state"] == "SUCCEEDED" and b4["outcome"] == "already-present", out
+        assert controller_pid() == pid, "the controller was killed at a fault point"
+        restart(fault="root-after-intent", action="pause")
+        sync_and_evaluate()
+        pid = controller_pid()
+        st, b5, out = build_wait()
+        assert st == 0 and b5["outcome"] == "already-present", out
+        assert controller_pid() == pid and hv.succeed(f"grep ^State: /proc/{pid}/status").split()[1] != "T"
+        print("RESULT fault points inert:", b4["id"], b5["id"])
+        restart()
+
+    with subtest("disabled: the daemon attestation alone serves no host-build route (production package)"):
+        off.wait_for_unit("strata-controller.service")
+        off.wait_until_succeeds("su operator -c 'strata host status' >/dev/null")
+        st, out = off.execute("su operator -c 'strata host build' 2>&1")
+        print("RESULT disabled CLI:", st, out.strip())
+        assert st == 1 and out.strip() == "strata host build: host builds aren't enabled on this controller: the host-build API is off unless the host's NixOS configuration sets strata.gitops.hostBuild.enable (if it is set, the controller's startup recovery of host builds failed: see journalctl -u strata-controller). Nothing was started", out
+        for method, path in [("POST", "builds"), ("GET", "builds"), ("GET", "builds/hb-20261202T120000Z-abcdef"),
+                             ("POST", "builds/hb-20261202T120000Z-abcdef/resolve"), ("POST", "builds/hb-20261202T120000Z-abcdef/recover-root")]:
+            code = off.succeed(f"curl -s -o /tmp/body -w '%{{http_code}}' -X {method} --unix-socket /run/strata/controller.sock http://c/api/v1/nodes/off/{path}").strip()
+            body = off.succeed("cat /tmp/body")
+            assert code == "404" and "not_found" not in body, (method, path, code, body)
+        cfg = off.succeed("curl -s --unix-socket /run/strata/controller.sock http://c/api/v1/nodes/off/configuration")
+        assert "buildAdmission" not in cfg and '"build"' not in cfg, cfg
+        off.fail("test -e /var/lib/strata-controller/builds")
+        assert json.loads(off.succeed("strata version --json"))["faultInjection"] is False
+
+  ''
+  + ''
     with subtest("retention and recover-root"):
         # SUCCEEDED: b1, b2, b3, b4. b1's build root is released by retention.
         r1 = show(b1["id"])

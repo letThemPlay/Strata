@@ -442,7 +442,7 @@ func (x *Executor) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 	if err != nil {
 		return hostbuild.Classification{}, err //nolint:wrapcheck // the gate describes it
 	}
-	obs := observeWindow(windowInput{
+	obs, _ := observeWindow(windowInput{ // never interrupted (no Ctx)
 		Observer: x.Observer, MainPID: mainPID,
 		SelfExit: ce != nil && selfExit(ce, reason, &monitor, att.InvocationID, after),
 		Locks:    locks, Now: x.now, Sleep: x.sleep,

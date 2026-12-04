@@ -108,15 +108,7 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 	if err := c.Init(ctx); err != nil {
 		return err
 	}
-	// Host build startup recovery runs before the API is served (§2). If it
-	// can't complete, host builds stay unavailable (fail closed); the
-	// workload pipeline is unaffected.
-	if c.Builds != nil {
-		if err := c.Builds.Recover(ctx); err != nil {
-			logger.ErrorContext(ctx, "host build recovery failed: host builds are unavailable", "error", err)
-			c.Builds = nil
-		}
-	}
+	c.recoverBuilds(ctx)
 	listener, err := agent.SystemdListener()
 	if err != nil {
 		return err //nolint:wrapcheck // Names the socket.
@@ -135,6 +127,20 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		return <-errc
 	}
 	return nil
+}
+
+// recoverBuilds runs host build startup recovery before the API is served
+// (§2). If it can't complete, host builds stay unavailable: Builds is
+// cleared, so the routes aren't registered (fail closed); the workload
+// pipeline is unaffected.
+func (c *Controller) recoverBuilds(ctx context.Context) {
+	if c.Builds == nil {
+		return
+	}
+	if err := c.Builds.Recover(ctx); err != nil {
+		c.log().ErrorContext(ctx, "host build recovery failed: host builds are unavailable", "error", err)
+		c.Builds = nil
+	}
 }
 
 // DefaultEvalSocket is the evaluation service's socket.

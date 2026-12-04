@@ -723,6 +723,22 @@ func TestAdmissionWithRoots(t *testing.T) {
 	// A refused resolution doesn't reopen.
 	e.append(unc, "RESOLVE_REFUSED", map[string]any{"uid": int64(0), "observations": "T2 not established"})
 	blocked("after a refused resolution", unc)
+	// An interrupted resolution (D6), well formed or malformed (here with
+	// RESOLUTION's fields), is never a resolution: still blocked, and
+	// startup recovery releases nothing for it.
+	e.append(unc, "RESOLVE_INTERRUPTED", map[string]any{"uid": int64(0), "reason": "controller-shutdown", "stage": "window", "observed": int64(3)})
+	e.append(unc, "RESOLVE_INTERRUPTED", map[string]any{"conclusion": "x", "sha256": "y", "evidence": "z"})
+	before := len(unc.Records())
+	unc, _ = e.recover(ctx, unc)
+	blocked("after interrupted resolutions and recovery", unc)
+	for _, r := range unc.Records()[before:] {
+		if strings.HasPrefix(r.Type, "ROOTS_RELEASE") {
+			t.Fatalf("recovery released roots after RESOLVE_INTERRUPTED: %v", types(unc))
+		}
+	}
+	if st, err := e.m.BuildStatus(unc); err != nil || st.Resolution || st.RootsReleased {
+		t.Fatalf("an interrupted resolution reads as resolved: %+v %v", st, err)
+	}
 	// RESOLUTION without ROOTS_RELEASED: still blocked (release pending).
 	e.append(unc, "RESOLUTION", map[string]any{"uid": int64(0), "conclusion": "x", "evidence": "y"})
 	if a := e.admission(unc); a.Reason != hostbuild.ReasonResolutionReleasePending {

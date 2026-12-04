@@ -72,7 +72,9 @@ func testPlan(t *testing.T) *hostbuild.BuildPlan {
 type fakeRoots struct {
 	verified bool
 	released [][]string
-	noVerify map[string]bool
+	// atRelease is the journal's record types when Release was called.
+	atRelease [][]string
+	noVerify  map[string]bool
 }
 
 func (r *fakeRoots) InputLink(id, p string) string {
@@ -102,8 +104,9 @@ func (r *fakeRoots) CompleteBuildRoot(_ context.Context, j *buildjournal.Journal
 	return true, err
 }
 
-func (r *fakeRoots) Release(_ *buildjournal.Journal, kinds ...string) (hostroots.ReleaseResult, error) {
+func (r *fakeRoots) Release(j *buildjournal.Journal, kinds ...string) (hostroots.ReleaseResult, error) {
 	r.released = append(r.released, kinds)
+	r.atRelease = append(r.atRelease, types(j))
 	return hostroots.ReleaseResult{Complete: true}, nil
 }
 
@@ -167,10 +170,15 @@ type fakeNix struct {
 	validErr error
 	started  int
 	client   string
+	// validity, if set, answers CheckValidity (tests: a shutdown during T5).
+	validity func(context.Context) (bool, error)
 }
 
 func (n *fakeNix) Client(context.Context) (string, string, error) { return n.client, "2.35.6", nil }
-func (n *fakeNix) CheckValidity(context.Context, string) (bool, error) {
+func (n *fakeNix) CheckValidity(ctx context.Context, _ string) (bool, error) {
+	if n.validity != nil {
+		return n.validity(ctx)
+	}
 	return n.valid, n.validErr
 }
 
@@ -629,7 +637,7 @@ func TestWindow(t *testing.T) {
 		}
 		return []int{100}
 	}, t4: true}
-	obs := observeWindow(windowInput{Observer: o, MainPID: 100, Now: clk.now, Sleep: clk.sleep, Interval: WindowInterval, Bound: WindowBound})
+	obs, _ := observeWindow(windowInput{Observer: o, MainPID: 100, Now: clk.now, Sleep: clk.sleep, Interval: WindowInterval, Bound: WindowBound})
 	if len(obs) != 3 || !obs[2].T2.Established || obs[1].T2.Established {
 		t.Fatalf("window: %d observations", len(obs))
 	}
@@ -639,7 +647,7 @@ func TestWindow(t *testing.T) {
 	// Never idle: bounded; the timeout is "not established".
 	o = &fakeObserver{procs: func(int) []int { return []int{100, 7} }, t4: true}
 	clk = &clock{t: time.Unix(0, 0)}
-	obs = observeWindow(windowInput{Observer: o, MainPID: 100, Now: clk.now, Sleep: clk.sleep, Interval: WindowInterval, Bound: WindowBound})
+	obs, _ = observeWindow(windowInput{Observer: o, MainPID: 100, Now: clk.now, Sleep: clk.sleep, Interval: WindowInterval, Bound: WindowBound})
 	last := obs[len(obs)-1]
 	if last.T2.Established || last.T3.Established || clk.t.Sub(time.Unix(0, 0)) > WindowBound || len(obs) != int(WindowBound/WindowInterval)+1 {
 		t.Errorf("timeout: %d observations, %s, %+v", len(obs), clk.t.Sub(time.Unix(0, 0)), last.T2)

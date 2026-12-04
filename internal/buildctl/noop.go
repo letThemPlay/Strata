@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -27,15 +28,20 @@ type view struct {
 	finalID                               string // FINAL_CHECK identity (plan ID)
 	resolution                            *buildjournal.Record
 	resolvedReleased                      bool
-	planN                                 int
-	planSha                               string
-	dryRun                                *buildjournal.Record
-	evidenceN                             int64
-	evidenceSha                           string
-	noop                                  *buildjournal.Record
-	created                               map[string]string // ROOT_CREATED link → path
-	createdAt, completedAt                time.Time
-	stateTimes                            []StateTime
+	lastResolve                           *buildjournal.Record // RESOLVE_REFUSED, RESOLVE_INTERRUPTED or RESOLUTION (view only)
+	// For rootRelease (Increment 19): the last intent's links while not
+	// ROOTS_RELEASED, and whether that intent ended release-incomplete.
+	pendingLinks           []string
+	releaseIncomplete      bool
+	planN                  int
+	planSha                string
+	dryRun                 *buildjournal.Record
+	evidenceN              int64
+	evidenceSha            string
+	noop                   *buildjournal.Record
+	created                map[string]string // ROOT_CREATED link → path
+	createdAt, completedAt time.Time
+	stateTimes             []StateTime
 }
 
 // StateTime is one state transition.
@@ -44,9 +50,12 @@ type StateTime struct {
 	At    time.Time `json:"at"`
 }
 
-func replay(j *buildjournal.Journal) view {
+func replay(j *buildjournal.Journal) view { return replayRecords(j.Records()) }
+
+// replayRecords replays recs, one snapshot of a journal's records.
+func replayRecords(recs []buildjournal.Record) view {
 	v := view{state: hostbuild.StatePending, created: map[string]string{}}
-	for _, r := range j.Records() {
+	for _, r := range recs {
 		at := time.Unix(0, r.At).UTC()
 		switch r.Type {
 		case "ADMITTED":
@@ -83,16 +92,82 @@ func replay(j *buildjournal.Journal) view {
 			}
 		case "RESOLUTION":
 			rc := r
-			v.resolution = &rc
+			v.resolution, v.lastResolve = &rc, &rc
+		case "RESOLVE_REFUSED", "RESOLVE_INTERRUPTED":
+			// Displayed only (lastResolve): never a resolution and never a
+			// reason to release anything.
+			rc := r
+			v.lastResolve = &rc
 		case "ROOTS_RELEASED":
 			if v.resolution != nil {
 				v.resolvedReleased = true
 			}
+			v.pendingLinks, v.releaseIncomplete = nil, false
+		case "ROOTS_RELEASE_INTENT":
+			v.pendingLinks, v.releaseIncomplete = r.Strs("links"), false
 		case "ROOT_CREATED":
 			v.created[r.Str("link")] = r.Str("path")
+		case "RECOVERY":
+			if r.Str("decision") == "release-incomplete" && v.pendingLinks != nil {
+				v.releaseIncomplete = true
+			}
 		}
 	}
 	return v
+}
+
+// Root release of a terminal build (Increment 19): the stage after the
+// build's outcome, reported as rootRelease.
+const (
+	RootReleaseWithheld   = "withheld"   // UNCERTAIN, not resolved: every root kept
+	RootReleasePending    = "pending"    // a required root is still a root, its release not yet journaled
+	RootReleaseIncomplete = "incomplete" // the release kept some links (still roots); retried at startup
+	RootReleaseComplete   = "complete"   // every required root released
+)
+
+// rootRelease derives the release stage ("" if not terminal) from v and
+// roots, the root reports of the same snapshot (hostroots.StatusOf), so it
+// is never complete while one of those reports shows a required root
+// created. The required kinds: SUCCEEDED, input; FAILED, input, build and
+// output; a resolved UNCERTAIN build, input and build (and its
+// ROOTS_RELEASED after RESOLUTION). Unresolved intents and failed
+// registrations are never created roots: not counted.
+func (v view) rootRelease(roots []hostroots.RootReport) string {
+	if !v.terminal {
+		return ""
+	}
+	var kinds []string
+	switch v.terminalState {
+	case hostbuild.StateSucceeded:
+		kinds = []string{hostroots.KindInput}
+	case hostbuild.StateFailed:
+		kinds = []string{hostroots.KindInput, hostroots.KindBuild, hostroots.KindOutput}
+	case hostbuild.StateUncertain:
+		if v.resolution == nil {
+			return RootReleaseWithheld
+		}
+		if !v.resolvedReleased {
+			return RootReleasePending
+		}
+		kinds = []string{hostroots.KindInput, hostroots.KindBuild}
+	default:
+		return RootReleasePending // not a known terminal state: never complete
+	}
+	// A link in a pending intent is still created (Release intends only
+	// created links; they stay created until ROOTS_RELEASED).
+	pending := false
+	for _, r := range roots {
+		if r.State == "created" && slices.Contains(kinds, r.Kind) {
+			pending = true
+		}
+	}
+	switch {
+	case !pending:
+		return RootReleaseComplete
+	case v.releaseIncomplete:
+		return RootReleaseIncomplete
+	}
+	return RootReleasePending
 }
 
 // ---- plans (§12.1: plans/<n>.json, PLAN {n, planId, sha256, …}) ----

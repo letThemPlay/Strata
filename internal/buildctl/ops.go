@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/letthemplay/Strata/internal/buildjournal"
 	"github.com/letthemplay/Strata/internal/hostbuild"
@@ -20,8 +22,41 @@ import (
 // Retain is how many SUCCEEDED builds keep their build root (§11.4).
 const Retain = 3
 
+// Resolve outcomes beside hostexec's refusal codes (§13.2, D6).
+const (
+	// CodeInterrupted: a controller shutdown interrupted the resolve
+	// before its evidence was complete (RESOLVE_INTERRUPTED).
+	CodeInterrupted = hostexec.ResolveInterrupted
+	// CodeUnavailable: not accepted, the controller is shutting down.
+	CodeUnavailable = "unavailable"
+)
+
+// ErrDetached is returned when the request ended (its client disconnected)
+// before the resolve completed: the resolve continues in the controller;
+// its outcome is recorded in the build's journal (the record's resolution
+// or lastResolve) and a repeated resolve reports it.
+var ErrDetached = errors.New("the request ended before the resolve completed; it continues, and its outcome is recorded in the build's record")
+
+// ErrNotAccepted is returned when the request had already ended (its
+// client disconnected) before the resolve was accepted: nothing was started
+// and nothing written.
+var ErrNotAccepted = errors.New("the request ended before the resolve was accepted; nothing was started")
+
+// ShutdownWait bounds how long a request interrupted by a controller
+// shutdown waits for its resolve's recorded outcome (the window stops
+// within one observation).
+const ShutdownWait = 5 * time.Second
+
 // Resolve resolves an UNCERTAIN build (§9.3). One resolve or recover-root
 // runs at a time (409 busy).
+//
+// Lifetime (D6): once accepted, the resolve runs in the controller's
+// context, never the request's: a client disconnect ends only the request
+// (ErrDetached) and the resolve continues, holding opMu, to its recorded
+// outcome. A controller shutdown cancels it: hostexec records
+// RESOLVE_INTERRUPTED, and opMu is released only after that record's
+// append returned. Acceptance is linearised with the controller's shutdown
+// (accept, Shutdown): an accepted resolve is always one Shutdown waits for.
 func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.Resolution, error) {
 	j, err := m.journal(id)
 	if err != nil {
@@ -30,8 +65,104 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 	if !m.opMu.TryLock() {
 		return hostexec.Resolution{}, refuse(CodeBusy, "another resolve or recover-root is running")
 	}
-	defer m.opMu.Unlock()
-	defer m.materialize(j)
+	m.mu.Lock()
+	base := m.base //nolint:contextcheck // the operation runs in the controller's context, never the request's (D6)
+	m.mu.Unlock()
+	if base == nil {
+		base = context.WithoutCancel(ctx) // no controller context (tests): never the request's
+	}
+	if err := m.accept(base, ctx); err != nil {
+		m.opMu.Unlock()
+		return hostexec.Resolution{}, err
+	}
+	// Accepted and registered: from here the resolve is the controller's.
+	m.log().InfoContext(base, "host build resolve accepted", "build", id, "uid", uid)
+	if m.afterAccept != nil {
+		m.afterAccept()
+	}
+	type outcome struct {
+		res hostexec.Resolution
+		err error
+	}
+	done := make(chan outcome, 1)
+	end := m.begin(id)
+	go func() {
+		defer m.resolves.Done()
+		res, err := m.resolve(base, j, uid)
+		if err != nil && replay(j).resolution != nil {
+			// RESOLUTION is durable, its release failed (startup
+			// recovery completes it).
+			m.releaseFailed(base, j, err)
+		}
+		end()
+		// The outcome is durable (journaled) here. Materialize, release
+		// opMu, and only then report it: whoever receives the outcome may
+		// immediately start the next operation.
+		m.materialize(j)
+		m.opMu.Unlock()
+		done <- outcome{res, err}
+	}()
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-ctx.Done():
+	}
+	if base.Err() == nil {
+		return hostexec.Resolution{}, ErrDetached // the client left; the resolve continues
+	}
+	// Shutdown: the resolve records its interruption promptly.
+	t := time.NewTimer(ShutdownWait)
+	defer t.Stop()
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-t.C:
+		return hostexec.Resolution{}, ErrDetached
+	}
+}
+
+// accept is the linearisation point between accepting a resolve and the
+// controller's shutdown. Under acceptMu, either shutdown won (Shutdown set
+// closing, or the controller's context has ended) and nothing is
+// registered, or the operation is registered in resolves before acceptMu
+// is released. Shutdown sets closing under acceptMu and only then waits
+// for resolves, so it waits for every resolve accepted before its
+// transition, and none is accepted after it. acceptMu is held only for
+// these checks, never during an operation.
+func (m *Manager) accept(base, req context.Context) error {
+	m.acceptMu.Lock()
+	defer m.acceptMu.Unlock()
+	switch {
+	case m.closing || base.Err() != nil:
+		return refuse(CodeUnavailable, "the controller is shutting down; nothing was started")
+	case req.Err() != nil:
+		return ErrNotAccepted
+	}
+	m.resolves.Add(1)
+	if m.inAccept != nil {
+		m.inAccept()
+	}
+	return nil
+}
+
+// Shutdown is the controller's shutdown of host builds, after its context
+// was cancelled: from its transition (closing, under acceptMu) no resolve
+// is accepted; it then waits for every accepted resolve (interrupted by the
+// cancelled context, or completing with complete evidence) and every
+// running build.
+func (m *Manager) Shutdown() {
+	m.acceptMu.Lock()
+	m.closing = true
+	m.acceptMu.Unlock()
+	if m.afterClose != nil {
+		m.afterClose()
+	}
+	m.resolves.Wait()
+	m.running.Wait()
+}
+
+// resolve is one resolve attempt (opMu held).
+func (m *Manager) resolve(ctx context.Context, j *buildjournal.Journal, uid int64) (hostexec.Resolution, error) {
 	plan, perr := loadPlan(j)
 	if perr != nil && j.Corrupt() == "" && replay(j).terminalState == hostbuild.StateUncertain {
 		return hostexec.Resolution{}, &Refusal{Code: CodeEstablished, Reason: "the build's plan can't be read: " + perr.Error()}
@@ -39,7 +170,11 @@ func (m *Manager) Resolve(ctx context.Context, id string, uid int64) (hostexec.R
 	res, err := m.Exec.Resolve(ctx, j, plan, uid)
 	var re *hostexec.ResolveError
 	if errors.As(err, &re) {
-		return res, &Refusal{Code: re.Code, Reason: re.Error(), Conditions: re.Conditions}
+		// The code once: Refusal.Error() prefixes it to the reason.
+		return res, &Refusal{Code: re.Code, Reason: strings.Join(re.Conditions, "; "), Conditions: re.Conditions}
+	}
+	if err != nil && ctx.Err() != nil {
+		m.log().WarnContext(ctx, "host build resolve stopped by shutdown", "build", filepath.Base(j.Dir()), "error", err)
 	}
 	return res, err //nolint:wrapcheck // described by hostexec
 }

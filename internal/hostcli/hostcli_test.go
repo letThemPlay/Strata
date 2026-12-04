@@ -227,8 +227,11 @@ func TestEvaluateNoWaitAndErrors(t *testing.T) {
 	if code, _, _ := host(t, socket, "activate"); code != cli.ExitUsage {
 		t.Errorf("unknown command: %d", code)
 	}
-	// Host builds before 5b-8: the routes are not served (404).
-	if code, _, errOut := host(t, socket, "build"); code != cli.ExitError || !strings.Contains(errOut, "aren't enabled") {
+	// Host builds not configured: the routes are not served (404); the
+	// message names the option and promises nothing about the host.
+	if code, _, errOut := host(t, socket, "build"); code != cli.ExitError || errOut != "strata host build: "+NotEnabled+"\n" ||
+		!strings.Contains(errOut, "strata.gitops.hostBuild.enable") || !strings.Contains(errOut, "Nothing was started") ||
+		!strings.Contains(errOut, "startup recovery of host builds failed") {
 		t.Errorf("build without the routes: %d %s", code, errOut)
 	}
 	if code, _, _ := host(t, socket, "status", "extra"); code != cli.ExitUsage {

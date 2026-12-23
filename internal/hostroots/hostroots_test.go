@@ -1134,6 +1134,16 @@ func TestN44ResolutionReleaseRegression(t *testing.T) {
 		if !strings.Contains(types(j), "RECOVERY") {
 			t.Error(types(j))
 		}
+		// O1: one incomplete outcome after the two recoveries; a third
+		// leaves the journal unchanged.
+		if got := o1Incomplete(j); len(got) != 1 {
+			t.Errorf("release-incomplete records %v: %s", got, types(j))
+		}
+		before := types(j)
+		j, _ = e.recover(ctx, j)
+		if types(j) != before {
+			t.Errorf("a third recovery wrote %s", strings.TrimPrefix(types(j), before))
+		}
 	})
 	t.Run("unresolved UNCERTAIN build with no valid root stays blocked", func(t *testing.T) {
 		e := newEnv(t)
@@ -1446,5 +1456,381 @@ func TestRS5BuildIntentPreserved(t *testing.T) {
 				t.Errorf("%s: status %+v %v", name, rootState(st, blink), err)
 			}
 		}
+	}
+}
+
+// ---- O1: a release that keeps a foreign link is idempotent across
+// startups (S8/C criteria §8 O1) ----
+
+const pForeign = "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-foreign"
+
+// o1Setup is a terminal build (state) with created input roots for paths,
+// each link then replaced by a symlink to pForeign: no longer Strata's own
+// link, so no release may remove it (N38).
+func o1Setup(ctx context.Context, t *testing.T, e *env, state string, resolved bool, paths ...string) (*buildjournal.Journal, []string) {
+	t.Helper()
+	j := e.build()
+	var links []string
+	for _, p := range paths {
+		if err := e.m.RegisterInput(ctx, j, p); err != nil {
+			t.Fatal(err)
+		}
+		links = append(links, e.m.InputLink(filepath.Base(j.Dir()), p))
+	}
+	switch state {
+	case hostbuild.StateFailed:
+		e.append(j, "STATE", map[string]any{"from": "PLANNING", "to": hostbuild.StateFailed})
+		e.append(j, "TERMINAL", map[string]any{"state": hostbuild.StateFailed, "outcome": "build-failed"})
+	case hostbuild.StateSucceeded:
+		e.append(j, "GATE", map[string]any{"pid": int64(1)})
+		e.append(j, "TERMINAL", map[string]any{"state": hostbuild.StateSucceeded, "outcome": "built"})
+	default:
+		e.append(j, "GATE", map[string]any{"pid": int64(1)})
+		e.append(j, "TERMINAL", map[string]any{"state": hostbuild.StateUncertain, "outcome": hostbuild.OutcomeControllerRestart})
+	}
+	if resolved {
+		e.append(j, "RESOLUTION", map[string]any{"uid": int64(0), "conclusion": "c", "evidence": "e"})
+	}
+	for _, l := range links {
+		if err := os.Remove(l); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(pForeign, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return j, links
+}
+
+func o1Added(j *buildjournal.Journal, from int) []buildjournal.Record { return j.Records()[from:] }
+
+func o1Types(rs []buildjournal.Record) string {
+	var t []string
+	for _, r := range rs {
+		t = append(t, r.Type)
+	}
+	return strings.Join(t, " ")
+}
+
+func o1Incomplete(j *buildjournal.Journal) [][]string {
+	var out [][]string
+	for _, r := range j.Records() {
+		if r.Type == "RECOVERY" && r.Str("decision") == "release-incomplete" {
+			out = append(out, r.Strs("preserved"))
+		}
+	}
+	return out
+}
+
+// o1Foreign checks every link is still the same foreign symlink (target and
+// inode).
+func o1Foreign(t *testing.T, links []string, inodes map[string]uint64) {
+	t.Helper()
+	for _, l := range links {
+		if got, err := os.Readlink(l); err != nil || got != pForeign {
+			t.Fatalf("foreign link %s changed: %q %v", l, got, err)
+		}
+		if inodes[l] != inode(t, l) {
+			t.Fatalf("foreign link %s replaced (inode)", l)
+		}
+	}
+}
+
+func TestO1ForeignLinkReleaseIdempotent(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name      string
+		state     string
+		resolved  bool
+		release   bool // startup recovery attempts a release of the input root
+		admission string
+	}{
+		{"resolved UNCERTAIN", hostbuild.StateUncertain, true, true, hostbuild.AdmissionBlocked},
+		{"FAILED", hostbuild.StateFailed, false, true, hostbuild.AdmissionOpen},
+		{"SUCCEEDED", hostbuild.StateSucceeded, false, true, hostbuild.AdmissionOpen},
+		{"unresolved UNCERTAIN (roots kept, never released)", hostbuild.StateUncertain, false, false, hostbuild.AdmissionBlocked},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			j, links := o1Setup(ctx, t, e, c.state, c.resolved, pA)
+			inodes := map[string]uint64{links[0]: inode(t, links[0])}
+			n := len(j.Records())
+			var rep Report
+			j, rep = e.recover(ctx, j)
+			first := o1Added(j, n)
+			want := "ROOT_MISMATCH"
+			if c.release {
+				want = "ROOTS_RELEASE_INTENT RECOVERY ROOT_MISMATCH"
+			}
+			if o1Types(first) != want {
+				t.Fatalf("first recovery added %q, want %q", o1Types(first), want)
+			}
+			if c.release {
+				if in := first[0].Strs("links"); len(in) != 1 || in[0] != links[0] {
+					t.Fatalf("intent %v", in)
+				}
+				if got := o1Incomplete(j); len(got) != 1 || len(got[0]) != 1 || got[0][0] != links[0] {
+					t.Fatalf("release-incomplete %v", got)
+				}
+			}
+			if r := rootState(rep, links[0]); r.State != "created" || r.Observation != "ROOT_MISMATCH" {
+				t.Fatalf("first recovery: root %+v", r)
+			}
+			o1Foreign(t, links, inodes)
+			stable := len(j.Records())
+			for i := 2; i <= 5; i++ {
+				j, rep = e.recover(ctx, j)
+				if added := o1Added(j, stable); len(added) != 0 {
+					t.Fatalf("recovery %d added %s", i, o1Types(added))
+				}
+				o1Foreign(t, links, inodes)
+				if strings.Contains(types(j), "ROOTS_RELEASED") {
+					t.Fatalf("recovery %d: ROOTS_RELEASED with a foreign link kept: %s", i, types(j))
+				}
+				if a := e.admission(j); a.State != c.admission {
+					t.Fatalf("recovery %d: admission %+v, want %s", i, a, c.admission)
+				}
+				if r := rootState(rep, links[0]); r.State != "created" || r.Observation != "ROOT_MISMATCH" {
+					t.Fatalf("recovery %d: root %+v", i, r)
+				}
+			}
+			if c.release && len(o1Incomplete(j)) != 1 {
+				t.Fatalf("release-incomplete records: %v", o1Incomplete(j))
+			}
+		})
+	}
+}
+
+// TestO1ChangedEvidenceRecorded: the deduplication is by the pending
+// release and its kept-link set, not by "an incomplete outcome exists": a
+// retry that keeps a different set is journaled, and once every link is
+// Strata's own again the release completes.
+func TestO1ChangedEvidenceRecorded(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	j, links := o1Setup(ctx, t, e, hostbuild.StateFailed, false, pA, pB)
+	j, _ = e.recover(ctx, j)
+	if got := o1Incomplete(j); len(got) != 1 || strings.Join(got[0], " ") != strings.Join(links, " ") {
+		t.Fatalf("first outcome %v, want %v", got, links)
+	}
+	intents := strings.Count(types(j), "ROOTS_RELEASE_INTENT")
+	// Unchanged: nothing more.
+	n := len(j.Records())
+	j, _ = e.recover(ctx, j)
+	if added := o1Added(j, n); len(added) != 0 {
+		t.Fatalf("unchanged retry added %s", o1Types(added))
+	}
+	// The second link is Strata's own again: the retry removes it and keeps
+	// only the first, a different outcome, which is recorded once.
+	if err := os.Remove(links[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pB, links[1]); err != nil {
+		t.Fatal(err)
+	}
+	n = len(j.Records())
+	j, _ = e.recover(ctx, j)
+	added := o1Added(j, n)
+	// The new outcome (only the first link kept), then the existing
+	// observation that the second link, still unreleased under the
+	// pending intent, is absent.
+	if o1Types(added) != "RECOVERY ROOT_MISSING" || strings.Join(added[0].Strs("preserved"), " ") != links[0] ||
+		added[1].Str("link") != links[1] {
+		t.Fatalf("changed retry added %s %v", o1Types(added), added)
+	}
+	if exists(links[1]) {
+		t.Fatal("Strata's own link not released")
+	}
+	if strings.Count(types(j), "ROOTS_RELEASE_INTENT") != intents {
+		t.Fatalf("a second intent: %s", types(j))
+	}
+	n = len(j.Records())
+	j, _ = e.recover(ctx, j)
+	if added := o1Added(j, n); len(added) != 0 {
+		t.Fatalf("unchanged retry after the change added %s", o1Types(added))
+	}
+	// The first link becomes Strata's own too: the release completes.
+	if err := os.Remove(links[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pA, links[0]); err != nil {
+		t.Fatal(err)
+	}
+	n = len(j.Records())
+	j, _ = e.recover(ctx, j)
+	if got := o1Types(o1Added(j, n)); !strings.HasPrefix(got, "ROOTS_RELEASED") {
+		t.Fatalf("completed retry added %q", got)
+	}
+	if exists(links[0]) || len(o1Incomplete(j)) != 2 {
+		t.Fatalf("after completion: link %v, outcomes %v", exists(links[0]), o1Incomplete(j))
+	}
+	n = len(j.Records())
+	j, _ = e.recover(ctx, j)
+	if added := o1Added(j, n); len(added) != 0 {
+		t.Fatalf("recovery after ROOTS_RELEASED added %s", o1Types(added))
+	}
+}
+
+// TestO1StartupSingleRelease: within one startup, step 4 doesn't retry the
+// pending release step 2 just retried and left incomplete.
+func TestO1StartupSingleRelease(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name     string
+		state    string
+		resolved bool
+	}{
+		{"resolved UNCERTAIN", hostbuild.StateUncertain, true},
+		{"FAILED", hostbuild.StateFailed, false},
+		{"SUCCEEDED", hostbuild.StateSucceeded, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			calls := 0
+			e.m.releaseHook = func() { calls++ }
+			j, _ := o1Setup(ctx, t, e, c.state, c.resolved, pA)
+			n := len(j.Records())
+			j, _ = e.recover(ctx, j) // no pending release yet: step 4 only
+			if calls != 1 || o1Types(o1Added(j, n)) != "ROOTS_RELEASE_INTENT RECOVERY ROOT_MISMATCH" {
+				t.Fatalf("first startup: %d release calls, added %s", calls, o1Types(o1Added(j, n)))
+			}
+			for i := 2; i <= 4; i++ {
+				calls, n = 0, len(j.Records())
+				j, _ = e.recover(ctx, j) // step 2 retries; step 4 must not
+				if calls != 1 {
+					t.Fatalf("startup %d: %d release calls, want 1 (step 2 only)", i, calls)
+				}
+				if added := o1Added(j, n); len(added) != 0 {
+					t.Fatalf("startup %d added %s", i, o1Types(added))
+				}
+			}
+		})
+	}
+}
+
+// TestO1TargetChangeNotReleaseEvidence pins the O1 evidence identity (owner
+// decision, O1 follow-up): a RECOVERY release-incomplete outcome is
+// identified by the pending intent and the set of kept link paths only. A
+// kept foreign entry that changes its symlink target (A→B) or its type
+// (symlink→regular file) at the same path is still kept for the same
+// reason, so the retry appends nothing. The link's observed content is
+// ROOT_MISMATCH's evidence, journaled once per link as before (N39);
+// that record going stale is a separate follow-up, not changed here. Each
+// recovery uses a new Manager over the reopened journal (restart: the
+// dedup is derived from journal records only).
+func TestO1TargetChangeNotReleaseEvidence(t *testing.T) {
+	ctx := t.Context()
+	const pForeignB = "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-foreign-b"
+	for _, c := range []struct {
+		name      string
+		state     string
+		resolved  bool
+		admission string
+	}{
+		{"resolved UNCERTAIN", hostbuild.StateUncertain, true, hostbuild.AdmissionBlocked},
+		{"FAILED", hostbuild.StateFailed, false, hostbuild.AdmissionOpen},
+		{"SUCCEEDED", hostbuild.StateSucceeded, false, hostbuild.AdmissionOpen},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			j, links := o1Setup(ctx, t, e, c.state, c.resolved, pA)
+			x := links[0]
+			restart := func() *buildjournal.Journal {
+				m := e.m
+				e.m = &Manager{StateDir: m.StateDir, AutoDir: m.AutoDir, UID: m.UID, AutoUID: m.AutoUID, Nix: m.Nix}
+				j, _ = e.recover(ctx, j)
+				return j
+			}
+			// check: the entry at x is untouched (same inode, same content),
+			// no ROOTS_RELEASED, admission as before, one release-incomplete
+			// naming x, one ROOT_MISMATCH.
+			check := func(step string, ino uint64, target, content string) {
+				t.Helper()
+				if got := inode(t, x); got != ino {
+					t.Fatalf("%s: entry at %s replaced (inode %d, want %d)", step, x, got, ino)
+				}
+				if target != "" {
+					if got, err := os.Readlink(x); err != nil || got != target {
+						t.Fatalf("%s: link changed: %q %v", step, got, err)
+					}
+				} else if got, err := os.ReadFile(x); err != nil || string(got) != content {
+					t.Fatalf("%s: file changed: %q %v", step, got, err)
+				}
+				if strings.Contains(types(j), "ROOTS_RELEASED") {
+					t.Fatalf("%s: ROOTS_RELEASED with a kept entry: %s", step, types(j))
+				}
+				if a := e.admission(j); a.State != c.admission {
+					t.Fatalf("%s: admission %+v, want %s", step, a, c.admission)
+				}
+				if got := o1Incomplete(j); len(got) != 1 || len(got[0]) != 1 || got[0][0] != x {
+					t.Fatalf("%s: release-incomplete records %v", step, got)
+				}
+				if n := strings.Count(types(j), "ROOT_MISMATCH"); n != 1 {
+					t.Fatalf("%s: %d ROOT_MISMATCH records: %s", step, n, types(j))
+				}
+			}
+			unchanged := func(step string, ino uint64, target, content string) {
+				t.Helper()
+				n := len(j.Records())
+				j = restart()
+				if added := o1Added(j, n); len(added) != 0 {
+					t.Fatalf("%s: added %s", step, o1Types(added))
+				}
+				check(step, ino, target, content)
+			}
+
+			n := len(j.Records())
+			j = restart()
+			if got := o1Types(o1Added(j, n)); got != "ROOTS_RELEASE_INTENT RECOVERY ROOT_MISMATCH" {
+				t.Fatalf("first recovery added %q", got)
+			}
+			ino := inode(t, x)
+			check("X->A first", ino, pForeign, "")
+			unchanged("X->A unchanged", ino, pForeign, "")
+
+			// Same path, changed target: still foreign, same kept set.
+			if err := os.Remove(x); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(pForeignB, x); err != nil {
+				t.Fatal(err)
+			}
+			ino = inode(t, x)
+			unchanged("X->B", ino, pForeignB, "")
+			unchanged("X->B unchanged", ino, pForeignB, "")
+
+			// Same path, changed type: a regular file is kept, never removed.
+			if err := os.Remove(x); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(x, []byte("foreign file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ino = inode(t, x)
+			unchanged("X regular file", ino, "", "foreign file")
+			unchanged("X regular file unchanged", ino, "", "foreign file")
+
+			// Control: the kept set changing (X becomes Strata's own link
+			// again) is still acted on: the release completes once.
+			if err := os.Remove(x); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(pA, x); err != nil {
+				t.Fatal(err)
+			}
+			n = len(j.Records())
+			j = restart()
+			if got := o1Types(o1Added(j, n)); got != "ROOTS_RELEASED" {
+				t.Fatalf("own link restored: added %q, want ROOTS_RELEASED", got)
+			}
+			if exists(x) {
+				t.Fatal("own link not removed")
+			}
+			n = len(j.Records())
+			j = restart()
+			if added := o1Added(j, n); len(added) != 0 {
+				t.Fatalf("after ROOTS_RELEASED: added %s", o1Types(added))
+			}
+		})
 	}
 }

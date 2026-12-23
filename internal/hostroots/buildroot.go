@@ -46,6 +46,9 @@ func (m *Manager) buildsDir() (dir, bool, error) {
 // existing entry (another build's, or anything else) refuses, nothing
 // written. The client (Nix) would replace a link to another path (K5 G).
 func (m *Manager) IntendBuildRoot(j *buildjournal.Journal, path string) (string, error) {
+	if err := writable(j); err != nil {
+		return "", err
+	}
 	id, err := buildID(j)
 	if err != nil {
 		return "", err
@@ -90,6 +93,9 @@ func (m *Manager) IntendBuildRoot(j *buildjournal.Journal, path string) (string,
 //
 // It never re-registers and never removes anything.
 func (m *Manager) CompleteBuildRoot(ctx context.Context, j *buildjournal.Journal, path string) (bool, error) {
+	if err := writable(j); err != nil {
+		return false, err
+	}
 	id, err := buildID(j)
 	if err != nil {
 		return false, err

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,8 @@ type Manager struct {
 	// syncHook, if set (tests only), runs before each directory fsync and
 	// can make it fail.
 	syncHook func(path string) error
+	// releaseHook, if set (tests only), runs at each Release call.
+	releaseHook func()
 }
 
 // Kinds of root (§12.2 ROOT_INTENT kind).
@@ -154,6 +157,9 @@ func (m *Manager) RegisterInputChecked(ctx context.Context, j *buildjournal.Jour
 // 3); exit 0 (guard 4); N45; V and the automatic entry (guard 5); check;
 // then ROOT_CREATED.
 func (m *Manager) register(ctx context.Context, j *buildjournal.Journal, kind, link, path string, check func() error) error {
+	if err := writable(j); err != nil {
+		return err
+	}
 	if r := m.replay(j); r.links[link] != nil && r.links[link].Intent && !r.links[link].settled() {
 		return fmt.Errorf("%w: an earlier registration of %s is unresolved", ErrRefused, link)
 	}
@@ -444,8 +450,11 @@ type ReleaseResult struct {
 	Released  []string `json:"released"`
 	Preserved []string `json:"preserved,omitempty"`
 	Complete  bool     `json:"complete"`
-	Cleanup   Cleanup  `json:"cleanup"`
-	DirGone   bool     `json:"dirRemoved"`
+	// Unchanged: incomplete, and identical to the pending release's last
+	// recorded outcome, so nothing was journaled (O1).
+	Unchanged bool    `json:"unchanged,omitempty"`
+	Cleanup   Cleanup `json:"cleanup"`
+	DirGone   bool    `json:"dirRemoved"`
 }
 
 // Release releases the build's created, unreleased roots of the given
@@ -456,6 +465,12 @@ type ReleaseResult struct {
 // intents are never touched. Then temporary-link cleanup and rmdir of the
 // directory only if empty.
 func (m *Manager) Release(j *buildjournal.Journal, kinds ...string) (ReleaseResult, error) {
+	if m.releaseHook != nil {
+		m.releaseHook()
+	}
+	if err := writable(j); err != nil {
+		return ReleaseResult{}, err
+	}
 	id, err := buildID(j)
 	if err != nil {
 		return ReleaseResult{}, err
@@ -495,15 +510,24 @@ func (m *Manager) Release(j *buildjournal.Journal, kinds ...string) (ReleaseResu
 		}
 	}
 	faultpoint.Hit("release-before-released")
-	if len(res.Preserved) == 0 {
+	switch {
+	case len(res.Preserved) == 0:
 		res.Complete = true
 		if err := appendRec(j, "ROOTS_RELEASED", "release", map[string]any{"links": links}); err != nil {
 			return res, err
 		}
-	} else if err := appendRec(j, "RECOVERY", "release", map[string]any{
-		"decision": "release-incomplete", "preserved": res.Preserved,
-	}); err != nil {
-		return res, err
+	case len(r.pendingRelease) > 0 && r.pendingIncomplete != nil && slices.Equal(sortedCopy(res.Preserved), r.pendingIncomplete):
+		// O1: a retry of the same pending release (same intent) that kept
+		// exactly the links its last outcome recorded: that outcome is
+		// already durable; another identical record would only grow the
+		// journal at every startup or retention pass.
+		res.Unchanged = true
+	default:
+		if err := appendRec(j, "RECOVERY", "release", map[string]any{
+			"decision": decisionReleaseIncomplete, "preserved": res.Preserved,
+		}); err != nil {
+			return res, err
+		}
 	}
 	res.Cleanup, err = m.CleanupTemporary(j)
 	if err != nil {
@@ -594,6 +618,9 @@ const (
 // in between it is renamed back and kept. Nothing else is removed.
 // TMP_CLEANUP is journaled.
 func (m *Manager) CleanupTemporary(j *buildjournal.Journal) (Cleanup, error) {
+	if err := writable(j); err != nil {
+		return Cleanup{}, err
+	}
 	id, err := buildID(j)
 	if err != nil {
 		return Cleanup{}, err
@@ -745,10 +772,41 @@ func sameCleanup(last *buildjournal.Record, c Cleanup) bool {
 	return eq(last.Strs("remaining"), c.Remaining) && eq(last.Strs("unknown"), c.Unknown) && last.Bool("complete") == c.Complete
 }
 
-// appendRec appends one journal record (wrapped error).
+// writable refuses an operation that has an effect outside the journal
+// (a root link, its removal) when the journal refuses appends (refused or
+// corrupt, R-S slice 3), before any such effect: no root effect follows a
+// journal that can't record it, including effects that would rest on a
+// record committed before the refusal (a pending release intent). A
+// journal whose head.json lags is repaired first (RepairHead, R-S slice
+// 4): no root effect rests on a record not yet adopted; a failed repair
+// refuses the journal and the operation.
+func writable(j *buildjournal.Journal) error {
+	if err := j.RepairHead(); err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	return nil
+}
+
+// appendRec appends one journal record. The error wraps the journal's
+// *buildjournal.AppendError (%w): callers act on nil only, and a caller's
+// own wrapping keeps the outcome (errors.Is / errors.As).
 func appendRec(j *buildjournal.Journal, typ, step string, p map[string]any) error {
 	if _, err := j.Append(typ, step, 0, p); err != nil {
 		return fmt.Errorf("journal: %w", err)
 	}
 	return nil
+}
+
+// decisionReleaseIncomplete is the RECOVERY decision of a release that kept
+// a link (the intent stays pending).
+const decisionReleaseIncomplete = "release-incomplete"
+
+// sortedCopy is ss sorted, never nil (a recorded empty set is not "none").
+func sortedCopy(ss []string) []string {
+	out := slices.Clone(ss)
+	sort.Strings(out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }

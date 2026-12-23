@@ -68,7 +68,10 @@ func TestReleaseIntentWriteFails(t *testing.T) {
 			t.Fatalf("%s removed", l)
 		}
 	}
-	if a, _ := e.m.Admission(); a.State != hostbuild.AdmissionOpen {
+	// R-S slice 3: the broken journal (a size drift) refuses the object:
+	// admission is blocked journal-refused (it was open before slice 3,
+	// the build being terminal), until a restart.
+	if a, _ := e.m.Admission(); a.State != hostbuild.AdmissionBlocked || a.Reason != hostbuild.ReasonJournalRefused || a.BlockingBuild != id {
 		t.Fatalf("admission %+v", a)
 	}
 	// The list reports the same; record.json never holds the diagnostic.
@@ -86,6 +89,9 @@ func TestReleaseIntentWriteFails(t *testing.T) {
 	if r.RootRelease != RootReleaseComplete || !r.Settled || r.RootReleaseDiagnostic != nil ||
 		count(types(j), "ROOTS_RELEASE_INTENT") != 1 || count(types(j), "ROOTS_RELEASED") != 1 {
 		t.Fatalf("after restart %+v %v", r.Summary, types(j))
+	}
+	if a, _ := e.m.Admission(); a.State != hostbuild.AdmissionOpen || j.State() != buildjournal.StateUsable {
+		t.Fatalf("after restart: admission %+v journal %v", a, j.State())
 	}
 }
 
@@ -181,7 +187,9 @@ func TestResolutionReleaseWriteFails(t *testing.T) {
 	if d := r.RootReleaseDiagnostic; !r.Resolved || r.RootRelease != RootReleasePending || r.Settled || d == nil || d.Condition != ReleaseFailed {
 		t.Fatalf("%+v %+v", r.Summary, d)
 	}
-	if a, _ := e.m.Admission(); a.State != hostbuild.AdmissionBlocked || a.Reason != hostbuild.ReasonResolutionReleasePending {
+	// R-S slice 3: blocked journal-refused (the size drift refused the
+	// object), before slice 3 resolution-release-pending; both blocked.
+	if a, _ := e.m.Admission(); a.State != hostbuild.AdmissionBlocked || a.Reason != hostbuild.ReasonJournalRefused {
 		t.Fatalf("%+v", a)
 	}
 	e.exec.beforeRelease = nil

@@ -50,7 +50,12 @@ type replayed struct {
 	corrupt       string
 
 	pendingRelease []string // ROOTS_RELEASE_INTENT without a later ROOTS_RELEASED
-	lastCleanup    *buildjournal.Record
+	// pendingIncomplete is the preserved set (sorted) of the latest
+	// RECOVERY release-incomplete journaled for the pending intent (nil if
+	// none since that intent): what a retry of the same release already
+	// recorded (O1).
+	pendingIncomplete []string
+	lastCleanup       *buildjournal.Record
 
 	// noop is the committed NOOP record of a no-op build (5b-7, N51), nil
 	// if none; finalCheck is true once FINAL_CHECK is journaled.
@@ -127,13 +132,18 @@ func (m *Manager) replayRecords(corrupt string, recs []buildjournal.Record) *rep
 				rc := rec
 				r.recoverRoot = &rc
 			}
+			if rec.Str("decision") == decisionReleaseIncomplete && r.pendingRelease != nil {
+				r.pendingIncomplete = sortedCopy(rec.Strs("preserved"))
+			}
 		case "ROOTS_RELEASE_INTENT":
 			r.pendingRelease = rec.Strs("links")
+			r.pendingIncomplete = nil
 		case "ROOTS_RELEASED":
 			for _, l := range rec.Strs("links") {
 				get(l).Released = true
 			}
 			r.pendingRelease = nil
+			r.pendingIncomplete = nil
 			if r.resolution {
 				r.resolvedRel = true
 			}
@@ -163,9 +173,12 @@ func (m *Manager) BuildStatus(j *buildjournal.Journal) (hostbuild.BuildStatus, e
 		return hostbuild.BuildStatus{}, err
 	}
 	r := m.replay(j)
+	st := j.State()
 	return hostbuild.BuildStatus{
 		ID: id, State: r.state, Terminal: r.terminal, Resolution: r.resolution,
 		RootsReleased: r.resolvedRel, JournalCorrupt: r.corrupt != "",
+		JournalRefused:  st == buildjournal.StateRefused,
+		JournalDegraded: st == buildjournal.StateMetadataDegraded,
 	}, nil
 }
 
@@ -257,6 +270,11 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 		rep.Notes = append(rep.Notes, "journal-corrupt: not touched")
 		return rep, err
 	}
+	if err := writable(j); err != nil {
+		// Refused in this process (R-S slice 3): nothing is touched; the
+		// caller stops; a new process recovers from the files.
+		return Report{}, err
+	}
 	id, err := buildID(j)
 	if err != nil {
 		return Report{}, err
@@ -287,11 +305,16 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 		}
 	}
 
-	// 2. An interrupted release is completed (§11.4).
+	// 2. An interrupted release is completed (§11.4). If it stays
+	// incomplete (a link that isn't Strata's own is kept), step 4 doesn't
+	// retry the same pending release in this startup (O1).
+	retried := false
 	if r = m.replay(j); len(r.pendingRelease) > 0 {
-		if _, err := m.Release(j); err != nil {
+		res, err := m.Release(j)
+		if err != nil {
 			return Report{}, err
 		}
+		retried = !res.Complete
 	}
 
 	// 3. Realization step (§12.4); root state is not an input.
@@ -320,7 +343,7 @@ func (m *Manager) Recover(ctx context.Context, j *buildjournal.Journal) (Report,
 	// FAILED builds (and the build root of FAILED ones); all roots after a
 	// completed resolution. Unresolved UNCERTAIN builds keep every root.
 	r = m.replay(j)
-	if r.terminal {
+	if r.terminal && (!retried || len(r.pendingRelease) == 0) {
 		var kinds []string
 		switch {
 		case r.terminalState == hostbuild.StateFailed:

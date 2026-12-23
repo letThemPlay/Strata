@@ -168,9 +168,15 @@ func (m *Manager) RecoverRoot(ctx context.Context, j *buildjournal.Journal, uid 
 	res := RootRecovery{Link: link, Path: path}
 	r := m.replay(j)
 	s := r.links[link]
-	switch {
-	case j.Corrupt() != "":
+	if j.Corrupt() != "" {
 		return res, fmt.Errorf("%w: journal-corrupt", ErrRefused)
+	}
+	if err := writable(j); err != nil {
+		// Refused, or head.json's repair failed (which refuses it): not
+		// ErrRefused (an operator refusal journals); nothing written.
+		return res, err
+	}
+	switch {
 	case s == nil || !s.Created || s.Released || s.Path != path || (s.Kind != KindBuild && s.Kind != KindOutput):
 		return res, fmt.Errorf("%w: %s is not a created, unreleased build root of %s", ErrRefused, link, path)
 	case r.recoverRoot != nil:

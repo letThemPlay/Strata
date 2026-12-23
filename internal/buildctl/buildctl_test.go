@@ -378,6 +378,10 @@ type env struct {
 	exec  *fakeExec
 	roots *hostroots.Manager
 	state string
+	// faults: append fault injection (noop_n1_test.go), nil until used.
+	faults *faults
+	// owner: the test process's ownership of state (owner.go).
+	owner *Owner
 }
 
 func newEnv(t *testing.T) *env {
@@ -404,6 +408,14 @@ func newEnv(t *testing.T) *env {
 	roots := &hostroots.Manager{StateDir: state, AutoDir: auto, UID: os.Getuid(), AutoUID: os.Getuid(), Nix: nix, Attest: nix.attest}
 	x := &fakeExec{roots: roots, nix: nix, state: hostbuild.StateSucceeded}
 	e := &env{t: t, nix: nix, src: src, exec: x, roots: roots, state: state}
+	// The test process owns e's state for the test (a controller process's
+	// ownership, owner.go); every Manager of e uses it.
+	owner, err := AcquireOwner(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+	e.owner = owner
 	e.m = e.manager()
 	if err := e.m.Recover(t.Context()); err != nil {
 		t.Fatal(err)
@@ -411,9 +423,22 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
+// manager is a new Manager over e's state, as after a controller restart:
+// the previous Manager is retired (unusable). The ownership stays the
+// test process's (owner.go: held for the process's life; a real restart
+// is a new process with a new Owner).
 func (e *env) manager() *Manager {
+	if e.m != nil {
+		e.m.retire()
+	}
+	return e.manager0()
+}
+
+// manager0 is a new Manager over e's state with e's Owner.
+func (e *env) manager0() *Manager {
 	return &Manager{
-		Dir: e.state, Source: e.src, Roots: e.roots, Exec: e.exec, Nix: e.nix, Attest: e.nix.attest,
+		Owner: e.owner,
+		Dir:   e.state, Source: e.src, Roots: e.roots, Exec: e.exec, Nix: e.nix, Attest: e.nix.attest,
 		Node: "hv-01", Repository: "https://git.example/h.git",
 		Planner: &hostplan.Planner{Nix: e.nix, Attestation: e.nix.attest},
 		BootID:  "boot-1", Invocation: strings.Repeat("11", 16), StrataVersion: "test",
@@ -784,6 +809,7 @@ func TestRealizePrecondition(t *testing.T) {
 	// recovery ends the build FAILED interrupted-before-build.
 	e = newEnv(t)
 	ctx, cancel := context.WithCancel(t.Context())
+	e.m = e.manager() // Recover runs once per Manager (R-S slice 1): a fresh one with ctx as the controller's context
 	if err := e.m.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}

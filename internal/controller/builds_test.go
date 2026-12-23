@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -56,6 +57,7 @@ func buildsFor(t *testing.T, c *Controller) *buildctl.Manager {
 		Dir: dir, Source: c.BuildSource(), Nix: clientOnly{},
 		Roots:  &hostroots.Manager{StateDir: dir, AutoDir: dir, UID: os.Getuid()},
 		Attest: func() (string, error) { return strings.Repeat("ab", 16), nil },
+		Owner:  testOwner(t, dir),
 	}
 	if err := m.Recover(context.Background()); err != nil {
 		t.Fatal(err)
@@ -119,4 +121,55 @@ func TestHostBuildRoutesRecoveryFailed(t *testing.T) {
 		t.Fatal("a failed recovery left host builds available")
 	}
 	buildRoutesAbsent(t, c)
+	// R-S Finding A: the failed recovery kept the journals' ownership in
+	// the Controller, for the process's life: with the Manager dropped and
+	// the garbage collector run, nobody else can take it; only the
+	// orderly shutdown releases it.
+	for range 5 {
+		runtime.GC()
+	}
+	if c.buildsOwner == nil || !c.buildsOwner.Held() {
+		t.Fatal("a failed recovery released the ownership")
+	}
+	if _, err := buildctl.AcquireOwner(dir); !errors.Is(err, buildctl.ErrOwnerBusy) {
+		t.Fatalf("ownership taken while the controller runs: %v", err)
+	}
+	c.releaseBuildsOwner()
+	o, err := buildctl.AcquireOwner(dir)
+	if err != nil {
+		t.Fatalf("ownership not released at shutdown: %v", err)
+	}
+	_ = o.Close()
+}
+
+// TestRecoverBuildsOwnerBusy: another owner of the state directory (a
+// second controller): host builds are unavailable and nothing is
+// recovered or created.
+func TestRecoverBuildsOwnerBusy(t *testing.T) {
+	c, _, _ := hostController(t)
+	dir := t.TempDir()
+	other := testOwner(t, dir)
+	c.Builds = &buildctl.Manager{
+		Dir: dir, Source: c.BuildSource(), Nix: clientOnly{},
+		Roots: &hostroots.Manager{StateDir: dir, AutoDir: dir, UID: os.Getuid()},
+	}
+	c.recoverBuilds(t.Context())
+	if c.Builds != nil || c.buildsOwner != nil || !other.Held() {
+		t.Fatalf("builds %v owner %v", c.Builds, c.buildsOwner)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "builds")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("builds/ created without ownership: %v", err)
+	}
+	buildRoutesAbsent(t, c)
+}
+
+// testOwner owns dir for the test (a controller process's ownership).
+func testOwner(t *testing.T, dir string) *buildctl.Owner {
+	t.Helper()
+	o, err := buildctl.AcquireOwner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = o.Close() })
+	return o
 }

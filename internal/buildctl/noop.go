@@ -209,6 +209,10 @@ func loadPlan(j *buildjournal.Journal) (*hostbuild.BuildPlan, error) {
 	return plan, nil
 }
 
+// errCommittedMismatch: a committed <sub>/<n>.json whose content is not
+// the one its journal record names (damaged or replaced evidence).
+var errCommittedMismatch = errors.New("does not match its journal record")
+
 // readCommitted reads <sub>/<n>.json and checks its SHA-256.
 func readCommitted(dir, sub string, n int64, want string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Join(dir, sub, strconv.FormatInt(n, 10)+".json")) //nolint:gosec // the build directory
@@ -217,7 +221,7 @@ func readCommitted(dir, sub string, n int64, want string) ([]byte, error) {
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != want {
-		return nil, fmt.Errorf("%s %d does not match its journal record", sub, n)
+		return nil, fmt.Errorf("%s %d %w", sub, n, errCommittedMismatch)
 	}
 	return data, nil
 }
@@ -305,6 +309,9 @@ func (m *Manager) noop(ctx context.Context, j *buildjournal.Journal, plan *hostb
 	out := plan.Identity.Target.OutPath
 	check := m.unchanged(ctx, plan.Identity.Nix)
 	link, err := m.Roots.RegisterOutputRoot(ctx, j, out, check)
+	if errors.Is(err, buildjournal.ErrJournalRefused) {
+		return fmt.Errorf("output root: %w", err) // R-S slice 3: classification kept, not a refusal
+	}
 	if err != nil {
 		if code := codeOf(err); code == hostbuild.RefusedConfiguration || code == hostbuild.RefusedNixVersion {
 			return err //nolint:wrapcheck // a refusal
@@ -351,11 +358,21 @@ func (m *Manager) noop(ctx context.Context, j *buildjournal.Journal, plan *hostb
 	return nil
 }
 
+// errNoopUnverified marks a genuine verification failure of a committed
+// no-op: its evidence is missing, damaged, not a verified no-op, or not of
+// this build's final-checked plan, output and output root. Only this ends
+// the build FAILED (live or at startup); any other completeNoop error is
+// operational (a journal append, a registration read, a root release) and
+// leaves the committed no-op pending for startup recovery (R-S N-1).
+var errNoopUnverified = errors.New("the committed no-op does not verify")
+
 // completeNoop writes the terminal records of a committed no-op (live,
 // and at startup: like a committed EVIDENCE, the NOOP record is the
 // commit point). The NOOP evidence must verify; otherwise nothing is
-// written here and startup recovery ends the build FAILED
-// interrupted-before-build (nothing was built).
+// written here, the error wraps errNoopUnverified and the build ends
+// FAILED interrupted-before-build (nothing was built). It is idempotent:
+// a committed STATE{to SUCCEEDED} is never appended again, so a retry
+// after a failed TERMINAL append only writes what is missing.
 func (m *Manager) completeNoop(j *buildjournal.Journal) error {
 	v := replay(j)
 	if v.terminal || v.noop == nil || v.gate || !v.noopFinal {
@@ -363,12 +380,15 @@ func (m *Manager) completeNoop(j *buildjournal.Journal) error {
 	}
 	n, _ := v.noop.Payload["n"].(int64)
 	data, err := readCommitted(j.Dir(), "noop", n, v.noop.Str("sha256"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCommittedMismatch) {
+		return fmt.Errorf("%w: %w", errNoopUnverified, err)
+	}
 	if err != nil {
 		return err
 	}
 	var ev NoopEvidence
 	if err := json.Unmarshal(data, &ev); err != nil || ev.Schema != NoopSchema || !ev.OutputValid || !ev.RootVerified {
-		return fmt.Errorf("the no-op evidence is not a verified no-op")
+		return fmt.Errorf("%w: the no-op evidence is not a verified no-op", errNoopUnverified)
 	}
 	// The evidence is of this build's final-checked plan and registered
 	// output, never of another plan or path.
@@ -378,19 +398,23 @@ func (m *Manager) completeNoop(j *buildjournal.Journal) error {
 	}
 	if ev.PlanID == "" || ev.PlanID != v.finalID || ev.PlanID != v.noop.Str("planId") ||
 		ev.OutPath != reg.OutPath || ev.OutPath != v.noop.Str("outPath") {
-		return fmt.Errorf("the no-op evidence is not of this build's final-checked plan and output")
+		return fmt.Errorf("%w: the no-op evidence is not of this build's final-checked plan and output", errNoopUnverified)
 	}
 	if v.created[ev.RootLink] != ev.OutPath {
-		return fmt.Errorf("the no-op's output root has no ROOT_CREATED")
+		return fmt.Errorf("%w: the no-op's output root has no ROOT_CREATED", errNoopUnverified)
 	}
-	if _, err := j.Append("STATE", "noop", 0, map[string]any{"from": v.state, "to": hostbuild.StateSucceeded}); err != nil {
-		return fmt.Errorf("journaling STATE: %w", err)
+	if v.state != hostbuild.StateSucceeded {
+		if _, err := j.Append("STATE", "noop", 0, map[string]any{"from": v.state, "to": hostbuild.StateSucceeded}); err != nil {
+			return fmt.Errorf("journaling STATE: %w", err)
+		}
 	}
+	m.at("noop-after-state")
 	if _, err := j.Append("TERMINAL", "noop", 0, map[string]any{
 		"state": hostbuild.StateSucceeded, "outcome": hostbuild.OutcomeAlreadyPresent, "noop": true,
 	}); err != nil {
 		return fmt.Errorf("journaling TERMINAL: %w", err)
 	}
+	m.at("noop-after-terminal")
 	if _, err := m.Roots.Release(j, hostroots.KindInput); err != nil {
 		return fmt.Errorf("releasing input roots: %w", err)
 	}

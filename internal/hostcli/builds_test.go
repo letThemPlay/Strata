@@ -31,6 +31,9 @@ type buildAPI struct {
 	// controller); fail, if set, its HTTP status instead.
 	raw  string
 	fail int
+	// journal, if set, is the journal state the record reports (R-S
+	// slice 3: refused, metadata-degraded).
+	journal string
 }
 
 func (b *buildAPI) serve(t *testing.T) string {
@@ -90,12 +93,19 @@ func (b *buildAPI) serve(t *testing.T) string {
 			}
 		}
 		settled := rel != "" && rel != buildctl.RootReleasePending // as the controller derives it
-		rec := buildctl.Record{Summary: buildctl.Summary{ID: bid, State: st, RootRelease: rel, Settled: settled, OutPath: "/nix/store/" + strings.Repeat("a", 32) + "-x"}}
+		completion := ""
+		if rel == "completion" { // an outcome STATE without TERMINAL (R-S N-1)
+			rel, settled, completion = "", false, buildctl.CompletionPending
+		}
+		rec := buildctl.Record{Summary: buildctl.Summary{ID: bid, State: st, RootRelease: rel, Settled: settled, Completion: completion, OutPath: "/nix/store/" + strings.Repeat("a", 32) + "-x"}}
 		if cond != "" {
 			rec.RootReleaseDiagnostic = &buildctl.ReleaseDiagnostic{Condition: cond, Error: "journaling ROOTS_RELEASE_INTENT: no space left on device", Guidance: "guidance for " + cond}
 		}
 		if st == hostbuild.StateUncertain {
 			rec.Note = buildctl.UncertainNote
+		}
+		if b.journal != "" {
+			rec.Journal = &buildctl.JournalStatus{State: b.journal, Reason: "INDETERMINATE append of TERMINAL (seq 9) at head: test"}
 		}
 		reply(w, 200, rec)
 	})
@@ -347,6 +357,44 @@ func TestWaitContract(t *testing.T) {
 		b := &buildAPI{states: []string{running, running, hostbuild.StateSucceeded}}
 		if code, out, _ := host(t, b.serve(t), "build", "--wait"); code != cli.ExitOK || gets(b) != 3 || !strings.Contains(out, "root release complete") {
 			t.Fatalf("%d gets=%d %s", code, gets(b), out)
+		}
+	})
+}
+
+// TestCompletionPending (R-S N-1): an outcome state whose TERMINAL record
+// is not journaled is never shown or waited out as a final outcome.
+func TestCompletionPending(t *testing.T) {
+	pending := hostbuild.StateSucceeded + ":completion"
+	t.Run("--wait waits through a pending completion", func(t *testing.T) {
+		b := &buildAPI{states: []string{pending, pending, hostbuild.StateSucceeded}}
+		code, out, _ := host(t, b.serve(t), "build", "--wait")
+		b.mu.Lock()
+		gets := b.gets
+		b.mu.Unlock()
+		if code != cli.ExitOK || gets != 3 || strings.Contains(out, "completion pending") ||
+			!strings.Contains(out, "Result: SUCCEEDED; root release complete.") {
+			t.Fatalf("%d gets=%d %s", code, gets, out)
+		}
+	})
+	t.Run("--wait stopped while completion is pending: not final", func(t *testing.T) {
+		b := &buildAPI{states: []string{pending}}
+		code, out, errOut := host(t, b.serve(t), "build", "--wait", "--timeout", "300ms")
+		if code != ExitStopped || strings.Contains(out, "Result:") || !strings.Contains(errOut, "the outcome is not final; not settled") {
+			t.Fatalf("%d %s %s", code, out, errOut)
+		}
+	})
+	t.Run("show marks it", func(t *testing.T) {
+		b := &buildAPI{states: []string{pending}}
+		code, out, _ := host(t, b.serve(t), "show", bid)
+		if code != cli.ExitOK || !strings.Contains(out, "State:        SUCCEEDED*: completion pending (no TERMINAL record yet") {
+			t.Fatalf("%d %s", code, out)
+		}
+	})
+	t.Run("show of a final SUCCEEDED is unchanged", func(t *testing.T) {
+		b := &buildAPI{states: []string{hostbuild.StateSucceeded}}
+		code, out, _ := host(t, b.serve(t), "show", bid)
+		if code != cli.ExitOK || !strings.Contains(out, "State:        SUCCEEDED\n") || strings.Contains(out, "*") {
+			t.Fatalf("%d %s", code, out)
 		}
 	})
 }

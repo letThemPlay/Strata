@@ -228,7 +228,7 @@ func (m *Manager) RecoverRoot(ctx context.Context, id string, uid int64) (RootRe
 	}
 	link, path, cond := m.rootEligibility(ctx, j)
 	if cond != "" {
-		if j.Corrupt() == "" {
+		if j.Writable() == nil { // a corrupt or refused journal: nothing written (R-S slice 3)
 			if _, err := j.Append("ROOT_RECOVERY_REFUSED", "recover-root", 0, map[string]any{"uid": uid, "condition": truncate(cond, 512)}); err != nil {
 				return RootResult{}, fmt.Errorf("journaling ROOT_RECOVERY_REFUSED: %w", err)
 			}
@@ -254,6 +254,9 @@ func (m *Manager) rootEligibility(ctx context.Context, j *buildjournal.Journal) 
 	// 1. The journal verifies and record.json equals its replay.
 	if c := j.Corrupt(); c != "" {
 		return "", "", "1: journal-corrupt: " + c
+	}
+	if r := j.Refused(); r != "" {
+		return "", "", "1: journal-refused in this controller process: " + r
 	}
 	if !m.recordCurrent(j) {
 		return "", "", "1: record.json differs from the journal's replay"
@@ -382,7 +385,10 @@ func (m *Manager) succeeded() []string {
 	m.mu.Unlock()
 	var ids []string
 	for _, j := range newestFirst(js) {
-		if v := replay(j); j.Corrupt() == "" && v.terminal && v.terminalState == hostbuild.StateSucceeded {
+		// A refused journal's build is not counted (R-S slice 3): its last
+		// record's commit may be indeterminate; fewer counted builds only
+		// keep more roots.
+		if v := replay(j); j.Writable() == nil && v.terminal && v.terminalState == hostbuild.StateSucceeded {
 			ids = append(ids, filepath.Base(j.Dir()))
 		}
 	}

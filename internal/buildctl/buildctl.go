@@ -133,6 +133,11 @@ type Manager struct {
 	Log           *slog.Logger
 	// MaxReplans bounds the re-plan loop (§5.4 step 4: 3).
 	MaxReplans int
+	// Owner is the process's ownership lock of Dir's build journals
+	// (owner.go), acquired and retained by the controller for its life.
+	// Recover refuses without a held Owner of Dir; every entry point is
+	// unusable once it is closed.
+	Owner *Owner
 
 	// hook, if set (tests), runs at named crash points; faultpoint.Hit
 	// marks the same points in fault-injection builds (VM tests).
@@ -141,8 +146,12 @@ type Manager struct {
 	mu       sync.Mutex // creation, retention
 	opMu     sync.Mutex // resolve and recover-root: one at a time (409 busy)
 	journals map[string]*buildjournal.Journal
-	base     context.Context //nolint:containedctx // builds run in the controller's context
-	running  sync.WaitGroup
+	// ready is set once Recover completed with a held Owner. Both under
+	// mu. recovering: Recover was called (it runs once).
+	ready      bool
+	recovering bool
+	base       context.Context //nolint:containedctx // builds run in the controller's context
+	running    sync.WaitGroup
 
 	// Acceptance and shutdown (accept, Shutdown): acceptMu orders
 	// registering an operation against closing. ops: accepted opMu
@@ -236,6 +245,9 @@ func (m *Manager) journal(id string) (*buildjournal.Journal, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.readyLocked(); err != nil {
+		return nil, err
+	}
 	j := m.journals[id]
 	if j == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
@@ -261,6 +273,9 @@ func (m *Manager) allLocked() []*buildjournal.Journal {
 func (m *Manager) Admission() (hostbuild.Admission, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.readyLocked(); err != nil {
+		return hostbuild.Admission{}, err
+	}
 	return m.Roots.Admission(m.allLocked()) //nolint:wrapcheck // described by hostroots
 }
 
@@ -272,6 +287,9 @@ type Expect struct {
 
 // admitLocked is the D10 decision as a refusal (m.mu held).
 func (m *Manager) admitLocked() error {
+	if err := m.readyLocked(); err != nil {
+		return err
+	}
 	adm, err := m.Roots.Admission(m.allLocked())
 	if err != nil {
 		return refuse(hostbuild.RefusalOrphanBuild, "admission can't be decided: %v", err)
@@ -342,7 +360,14 @@ type Summary struct {
 	OutPath     string    `json:"outPath"`
 	CreatedAt   time.Time `json:"createdAt"`
 	CompletedAt time.Time `json:"completedAt,omitzero"`
-	Roots       string    `json:"roots"`
+	// Completion is "pending" (CompletionPending) while a STATE record has
+	// moved the build to an outcome state (SUCCEEDED or FAILED) but its
+	// TERMINAL record is not journaled (R-S N-1): state is the journal's,
+	// but the outcome is not final, outcome and completedAt are empty and
+	// the build is not settled. Absent otherwise (and so absent from every
+	// earlier record.json).
+	Completion string `json:"completion,omitempty"`
+	Roots      string `json:"roots"`
 	// RootRelease is the root release after the outcome (Increment 19):
 	// withheld | pending | incomplete | complete; absent before TERMINAL.
 	// SUCCEEDED is the build's outcome; the release is a separate stage.
@@ -355,8 +380,54 @@ type Summary struct {
 	// what this controller run knows beyond the journal (diag.go). Not in
 	// record.json.
 	RootReleaseDiagnostic *ReleaseDiagnostic `json:"rootReleaseDiagnostic,omitempty"`
+	// Journal is the journal object's state when it is not usable
+	// (metadata-degraded, refused or corrupt; R-S slice 3), from this
+	// controller process's state: set by Show and List, never in
+	// record.json (a refusal is never persisted; a restart opens the
+	// journal afresh).
+	Journal *JournalStatus `json:"journal,omitempty"`
 
 	pendingIntent bool // ROOTS_RELEASE_INTENT without ROOTS_RELEASED (this snapshot)
+}
+
+// JournalStatus is a build journal's state other than usable.
+type JournalStatus struct {
+	// State: metadata-degraded (a valid record beyond head.json not yet
+	// adopted; startup recovery adopts it first, so not expected to be
+	// seen; blocks admission as journal-metadata-degraded, R-S slice 4),
+	// refused (no append in this process; blocks admission as
+	// journal-refused) or corrupt (§12.3; blocks admission as
+	// journal-corrupt).
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// journalStatus is j's JournalStatus, nil when the journal is usable.
+func journalStatus(j *buildjournal.Journal) *JournalStatus {
+	switch st := j.State(); st {
+	case buildjournal.StateUsable:
+		return nil
+	case buildjournal.StateRefused:
+		return &JournalStatus{State: st.String(), Reason: truncate(j.Refused(), MaxDiagnosticError)}
+	case buildjournal.StateCorrupt:
+		return &JournalStatus{State: st.String(), Reason: j.Corrupt()}
+	default:
+		return &JournalStatus{State: st.String()}
+	}
+}
+
+// CompletionPending is the completion of an outcome state without its
+// TERMINAL record.
+const CompletionPending = "pending"
+
+// Final reports whether the build's outcome is journaled final (its
+// TERMINAL record): never while completion is pending.
+func (s Summary) Final() bool {
+	switch s.State {
+	case hostbuild.StateSucceeded, hostbuild.StateFailed, hostbuild.StateUncertain:
+		return s.Completion == ""
+	}
+	return false
 }
 
 // settled is the completion condition: the state is terminal and the root
@@ -437,10 +508,14 @@ func (m *Manager) Create(ctx context.Context, uid int64, expect *Expect) (Summar
 		return Summary{}, fmt.Errorf("creating build %s: %w", id, err)
 	}
 	if _, err := j.Append("ADMITTED", "admission", 0, map[string]any{"uid": uid}); err != nil {
+		if errors.Is(err, buildjournal.ErrJournalRefused) {
+			// R-S slice 3: ADMITTED's commit is indeterminate (it may be
+			// durable): the build stays known to this process, its journal
+			// refused, so admission is blocked (journal-refused) until a
+			// restart recovers it from its files. No workflow runs.
+			m.journals[id] = j
+		}
 		return Summary{}, fmt.Errorf("journaling ADMITTED: %w", err)
-	}
-	if m.journals == nil {
-		m.journals = map[string]*buildjournal.Journal{}
 	}
 	end := m.begin(id) // running from before the build is visible
 	m.journals[id] = j
@@ -474,11 +549,32 @@ func (m *Manager) run(ctx context.Context, j *buildjournal.Journal, t Target, ev
 		return
 	}
 	m.log().WarnContext(ctx, "host build refused or failed", "build", id, "error", err)
-	if v := replay(j); v.terminal || v.gate {
+	m.at("run-error")
+	v := replay(j)
+	if v.terminal || v.gate {
 		if v.terminal {
 			m.releaseFailed(ctx, j, err)
 		}
 		return // realization (or the no-op commit) decided the outcome
+	}
+	if jerr := j.Writable(); jerr != nil || errors.Is(err, buildjournal.ErrJournalRefused) {
+		// R-S slice 3: the journal refuses appends (an indeterminate or
+		// refused append outcome, here or earlier): no compensating
+		// FAILED record and no root release. The build stays as its
+		// journal records it, admission is blocked (journal-refused) and
+		// startup recovery settles it from the files.
+		m.log().ErrorContext(ctx, "host build: journal refused; nothing more is recorded in this process",
+			"build", id, "error", truncate(err.Error(), MaxDiagnosticError), "journal", jerr)
+		return
+	}
+	if v.noop != nil && !errors.Is(err, errNoopUnverified) {
+		// A committed no-op whose completion failed operationally (a
+		// journal append, a registration read): its outcome is decided by
+		// the NOOP commit point, never FAILED here. No live retry: the
+		// build stays pending and startup recovery completes it (R-S N-1).
+		m.log().ErrorContext(ctx, "host build: committed no-op not completed; startup recovery completes it",
+			"build", id, "error", truncate(err.Error(), MaxDiagnosticError))
+		return
 	}
 	code := codeOf(err)
 	if code == "" {
@@ -672,7 +768,7 @@ func (m *Manager) workflow(ctx context.Context, j *buildjournal.Journal, t Targe
 		// settles the BUILDING journal (no GATE: interrupted-before-build).
 		return err //nolint:wrapcheck // as below
 	}
-	if err != nil && errors.Is(err, hostexec.ErrPrecondition) {
+	if err != nil && errors.Is(err, hostexec.ErrPrecondition) && j.Writable() == nil {
 		// Nothing was started and nothing written (§9.1 not-started): the
 		// build ends FAILED with the refusal, its roots released.
 		code := codeOf(err)
@@ -722,6 +818,9 @@ func (m *Manager) protect(ctx context.Context, j *buildjournal.Journal, plan *ho
 			continue
 		}
 		if err := m.Roots.RegisterInputChecked(ctx, j, p, check); err != nil {
+			if errors.Is(err, buildjournal.ErrJournalRefused) {
+				return fmt.Errorf("frontier path %s: %w", p, err) // R-S slice 3: classification kept, not a refusal
+			}
 			if code := codeOf(err); code == hostbuild.RefusedConfiguration || code == hostbuild.RefusedNixVersion {
 				return err //nolint:wrapcheck // a refusal
 			}
@@ -738,6 +837,9 @@ func (m *Manager) protect(ctx context.Context, j *buildjournal.Journal, plan *ho
 func (m *Manager) finalCheck(ctx context.Context, j *buildjournal.Journal, t Target, ev Evaluation, plan *hostbuild.BuildPlan, noop bool) error {
 	if c := j.Corrupt(); c != "" {
 		return refuse(hostbuild.RefusalOrphanBuild, "journal-corrupt: %s", c)
+	}
+	if err := j.Writable(); err != nil {
+		return fmt.Errorf("final check: %w", err) // refused in this process (R-S slice 3)
 	}
 	if err := hostbuild.VerifyPlan(plan); err != nil {
 		return refuse(hostbuild.RefusedPlanMismatch, "%v", err)

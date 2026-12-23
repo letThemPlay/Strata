@@ -156,6 +156,7 @@ func admittingBuilds(t *testing.T, c *Controller) *buildctl.Manager {
 		Roots:  &hostroots.Manager{StateDir: dir, AutoDir: dir, UID: os.Getuid()},
 		Attest: func() (string, error) { return strings.Repeat("ab", 16), nil },
 		Node:   "hv-01",
+		Owner:  testOwner(t, dir),
 	}
 	if err := m.Recover(context.Background()); err != nil {
 		t.Fatal(err)

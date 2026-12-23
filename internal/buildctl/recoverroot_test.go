@@ -535,3 +535,62 @@ func TestRetentionResolveShutdownNoDeadlock(t *testing.T) {
 	}
 	opFree(t, e.m)
 }
+
+// TestO1RetentionForeignLinkIdempotent (S8/C criteria §8 O1): retention's
+// release of an old SUCCEEDED build whose build root link was replaced by
+// a foreign one keeps that link, journals its incomplete outcome once, and
+// later retention passes (each a retry of the same pending release, same
+// kept link) add nothing.
+func TestO1RetentionForeignLinkIdempotent(t *testing.T) {
+	e, _ := createEnv(t)
+	e.nix.setValid(topOut, true)
+	var ids []string
+	for range Retain {
+		_, r := e.build()
+		if r.State != hostbuild.StateSucceeded {
+			t.Fatalf("%+v", r.Summary)
+		}
+		ids = append(ids, r.ID)
+	}
+	x := ids[0]
+	link := e.roots.BuildLink(x)
+	const foreign = "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-foreign"
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreign, link); err != nil {
+		t.Fatal(err)
+	}
+	jx, _ := e.m.journal(x)
+	n := len(jx.Records())
+	// One more SUCCEEDED build: x leaves the Retain most recent, and the
+	// build's completion runs retention.
+	if _, r := e.build(); r.State != hostbuild.StateSucceeded {
+		t.Fatalf("%+v", r.Summary)
+	}
+	incomplete := func() (c int) {
+		for _, r := range jx.Records() {
+			if r.Type == "RECOVERY" && r.Str("decision") == "release-incomplete" {
+				c++
+			}
+		}
+		return c
+	}
+	if ts := since(types(jx), n); !slices.Equal(ts, []string{"ROOTS_RELEASE_INTENT", "RECOVERY"}) || incomplete() != 1 {
+		t.Fatalf("first retention: %v", ts)
+	}
+	stable := len(jx.Records())
+	for i := range 3 {
+		e.m.retention()
+		if ts := since(types(jx), stable); len(ts) != 0 {
+			t.Fatalf("retention pass %d added %v", i+2, ts)
+		}
+		if got, err := os.Readlink(link); err != nil || got != foreign {
+			t.Fatalf("retention pass %d: the foreign link changed: %q %v", i+2, got, err)
+		}
+		if slices.Contains(since(types(jx), n), "ROOTS_RELEASED") || rootState(t, e, x, link) != "created" {
+			t.Fatalf("retention pass %d: %v, root %s", i+2, types(jx), rootState(t, e, x, link))
+		}
+	}
+	opFree(t, e.m)
+}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/letthemplay/Strata/internal/buildctl"
+	"github.com/letthemplay/Strata/internal/buildjournal"
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/controller"
 	"github.com/letthemplay/Strata/internal/hostbuild"
@@ -244,8 +245,13 @@ func runBuild(ctx context.Context, cmd string, args []string, stdout, stderr io.
 			return printJSON(stdout, list)
 		}
 		_, _ = fmt.Fprintf(stdout, "%-27s %-10s %-26s %-8s %-12s %s\n", "ID", "STATE", "OUTCOME", "RESOLVED", "COMMIT", "ROOTS")
+		pending := false
 		for _, s := range list.Builds {
-			_, _ = fmt.Fprintf(stdout, "%-27s %-10s %-26s %-8v %-12s %s\n", s.ID, s.State, orNone(s.Outcome), s.Resolved, short(s.Commit), s.Roots)
+			_, _ = fmt.Fprintf(stdout, "%-27s %-10s %-26s %-8v %-12s %s\n", s.ID, stateLabel(s), orNone(s.Outcome), s.Resolved, short(s.Commit), s.Roots)
+			pending = pending || s.Completion == buildctl.CompletionPending
+		}
+		if pending {
+			_, _ = fmt.Fprintln(stdout, "* completion pending: no TERMINAL record yet; the outcome is not final (startup recovery completes it)")
 		}
 		return cli.ExitOK
 	case "show":
@@ -317,6 +323,8 @@ func waitBuild(ctx context.Context, c *client, base, id string, asJSON bool, tim
 		switch {
 		case last == nil:
 			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s continues; its outcome is unknown to this command\n", why, id)
+		case last.Completion == buildctl.CompletionPending:
+			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s reached %s but its TERMINAL record is not journaled: the outcome is not final; not settled. Startup recovery completes it: strata host show %s\n", why, id, last.State, id)
 		case last.RootRelease == buildctl.RootReleasePending:
 			_, _ = fmt.Fprintf(stderr, "stopped waiting (%s); build %s is %s, its root release was still pending; not settled. It continues: strata host show %s\n", why, id, last.State, id)
 		default:
@@ -346,6 +354,17 @@ func waitBuild(ctx context.Context, c *client, base, id string, asJSON bool, tim
 			return stopped("incompatible or malformed reply")
 		}
 		last = &r
+		if js := r.Journal; js != nil && js.State == buildjournal.StateRefused.String() {
+			// R-S slice 3: nothing more is recorded for the build in this
+			// controller process and its last record's commit may be
+			// indeterminate: never reported as a result, settled or not.
+			if asJSON {
+				_ = printJSON(stdout, r)
+			} else {
+				printRecord(stdout, r)
+			}
+			return stopped("the build's journal is refused in this controller run; nothing more is recorded until the controller restarts, whose startup recovery settles the build")
+		}
 		if r.Settled {
 			if asJSON {
 				_ = printJSON(stdout, r)
@@ -406,6 +425,15 @@ func decodeWaitRecord(raw []byte) (buildctl.Record, error) {
 	return r, nil
 }
 
+// stateLabel is the displayed state: an outcome state whose TERMINAL
+// record is not journaled is marked, never shown as a final outcome.
+func stateLabel(s buildctl.Summary) string {
+	if s.Completion == buildctl.CompletionPending {
+		return s.State + "*"
+	}
+	return s.State
+}
+
 // resultLine is --wait's last line: the outcome and the root release, so
 // that an incomplete release never reads as a plain success. The exit code
 // is the outcome only.
@@ -427,14 +455,27 @@ func resultLine(r buildctl.Record) string {
 func printRecord(w io.Writer, r buildctl.Record) {
 	p := func(f string, a ...any) { _, _ = fmt.Fprintf(w, f, a...) }
 	p("Build:        %s\n", r.ID)
-	state := r.State
+	state := stateLabel(r.Summary)
 	if r.Outcome != "" {
 		state += " (" + r.Outcome + ")"
+	}
+	if r.Completion == buildctl.CompletionPending {
+		state += ": completion pending (no TERMINAL record yet: the outcome is not final; startup recovery completes it)"
 	}
 	if r.Resolved {
 		state += ", resolved"
 	}
 	p("State:        %s\n", state)
+	if js := r.Journal; js != nil {
+		switch js.State {
+		case buildjournal.StateRefused.String():
+			p("Journal:      REFUSED in this controller run: nothing more is recorded for this build until the controller restarts; admission is blocked (journal-refused)\n              %s\n", js.Reason)
+		case buildjournal.StateMetadataDegraded.String():
+			p("Journal:      metadata-degraded (a durable record beyond head.json, not yet adopted; startup recovery adopts it before anything else; admission is blocked (journal-metadata-degraded))\n")
+		default:
+			p("Journal:      %s: %s\n", js.State, js.Reason)
+		}
+	}
 	switch r.RootRelease {
 	case buildctl.RootReleasePending:
 		p("Root release: pending (the outcome is final; the release isn't journaled complete)\n")

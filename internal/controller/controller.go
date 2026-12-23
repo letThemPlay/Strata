@@ -148,6 +148,12 @@ type Controller struct {
 	Observer   SystemObserver
 	// Builds runs host builds (nil: host builds are not configured).
 	Builds *buildctl.Manager
+	// buildsOwner is the process's ownership lock of the host build
+	// journals (buildctl.Owner), acquired by recoverBuilds and retained
+	// here for the controller's life, also when recovery fails and Builds
+	// is dropped; released only by releaseBuildsOwner at orderly shutdown
+	// (or by the process's exit).
+	buildsOwner *buildctl.Owner
 	// Version is the controller's Strata version, recorded in deployments.
 	Version string
 	Log     *slog.Logger

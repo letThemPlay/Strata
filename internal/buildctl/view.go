@@ -157,6 +157,12 @@ func (m *Manager) recordOf(j *buildjournal.Journal, recs []buildjournal.Record) 
 		ID: reg.BuildID, State: v.state, Outcome: v.outcome, Resolved: v.resolution != nil,
 		OutPath: reg.OutPath, CreatedAt: v.createdAt, CompletedAt: v.completedAt,
 	}, States: v.stateTimes, FinalCheck: v.finalCheck, NoOp: v.noop != nil || v.noopFinal}
+	if !v.terminal {
+		switch v.state {
+		case hostbuild.StateSucceeded, hostbuild.StateFailed, hostbuild.StateUncertain:
+			r.Completion = CompletionPending
+		}
+	}
 	if r.States == nil {
 		r.States = []StateTime{}
 	}
@@ -258,6 +264,7 @@ func (m *Manager) Show(id string) (Record, error) {
 		return r, err
 	}
 	diagnose(&r.Summary, liveBefore, m.liveOf(id))
+	r.Journal = journalStatus(j)
 	if len(recs) > 0 {
 		last := recs[len(recs)-1]
 		r.JournalHead = &JournalHead{Seq: last.Seq, Hash: last.Hash}
@@ -274,6 +281,10 @@ func (m *Manager) List(limit int, before string) ([]Summary, string, error) {
 		return nil, "", refuse("invalid", "invalid build ID %q", before)
 	}
 	m.mu.Lock()
+	if err := m.readyLocked(); err != nil {
+		m.mu.Unlock()
+		return nil, "", err
+	}
 	js := m.allLocked()
 	m.mu.Unlock()
 	js = newestFirst(js)
@@ -296,6 +307,7 @@ func (m *Manager) List(limit int, before string) ([]Summary, string, error) {
 			s = Summary{ID: id, State: "UNCERTAIN", Outcome: "unreadable"}
 		}
 		diagnose(&s, liveBefore, m.liveOf(id))
+		s.Journal = journalStatus(j)
 		out = append(out, s)
 	}
 	return out, next, nil
@@ -322,7 +334,7 @@ func (m *Manager) Status() Status {
 		if st.Current == nil {
 			st.Current = &s
 		}
-		if s.State == hostbuild.StateSucceeded && st.LastSucceeded == nil {
+		if s.State == hostbuild.StateSucceeded && s.Final() && st.LastSucceeded == nil && (s.Journal == nil || s.Journal.State != buildjournal.StateRefused.String()) {
 			st.LastSucceeded = &s
 		}
 	}
@@ -389,21 +401,33 @@ func writeFile(dir, name string, data []byte) error {
 // completed; roots are settled; record.json is regenerated where it
 // differs (RECOVERY); then retention. It never re-runs a build and never
 // moves one to SUCCEEDED except from committed evidence.
+//
+// R-S slice 1: it refuses unless the Manager's Owner holds the
+// controller-wide ownership lock of Dir (owner.go), acquired by the
+// controller before any journal is opened and retained for the process's
+// life. It runs once per Manager. The Manager becomes usable (every
+// journal-accessing entry point: readyLocked) only after every build was
+// recovered; a failed Recover leaves it unusable (the controller then
+// drops the Manager but keeps the Owner, run.go).
 func (m *Manager) Recover(ctx context.Context) error {
 	m.mu.Lock()
-	m.base = ctx
-	if m.journals == nil {
-		m.journals = map[string]*buildjournal.Journal{}
+	if m.recovering {
+		m.mu.Unlock()
+		return errors.New("host build recovery already ran for this manager")
 	}
+	m.recovering = true
+	if !m.Owner.Held() || filepath.Clean(m.Owner.Dir()) != filepath.Clean(m.Dir) {
+		m.mu.Unlock()
+		return errors.New("host build recovery needs the held ownership lock of its state directory (buildctl.AcquireOwner)")
+	}
+	m.base = ctx
+	m.journals = map[string]*buildjournal.Journal{}
 	m.mu.Unlock()
 	ents, err := os.ReadDir(m.buildsDir())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("builds: %w", err)
 	}
-	for _, e := range ents {
+	for _, e := range ents { // none if builds/ doesn't exist yet
 		id := e.Name()
 		if !e.IsDir() || !hostbuild.ValidBuildID(id) {
 			continue
@@ -424,11 +448,30 @@ func (m *Manager) Recover(ctx context.Context) error {
 			m.log().WarnContext(ctx, "host build journal corrupt: blocks admission", "build", id, "reason", j.Corrupt())
 			continue
 		}
+		if j.State() == buildjournal.StateMetadataDegraded {
+			// R-S slice 4: a valid record beyond head.json is adopted
+			// (journal fsynced, head.json repaired; no record written)
+			// before any other recovery step. A failed repair refuses the
+			// journal and stops recovery: host builds stay unavailable
+			// until a restart repairs it.
+			if err := j.RepairHead(); err != nil {
+				return fmt.Errorf("build %s: adopting the journal record beyond head.json: %w", id, err)
+			}
+			m.log().InfoContext(ctx, "host build: journal record beyond head.json adopted; head.json repaired", "build", id, "records", ver.Records)
+		}
 		if _, err := m.Exec.Recover(j); err != nil {
 			return fmt.Errorf("build %s: realization recovery: %w", id, err)
 		}
 		if err := m.completeNoop(j); err != nil {
-			m.log().WarnContext(ctx, "host build: committed no-op not completed", "build", id, "error", err)
+			if !errors.Is(err, errNoopUnverified) {
+				// Operational: the committed no-op can be neither completed
+				// nor failed now. Recovery stops and host builds stay
+				// unavailable (fail closed) until a restart completes it.
+				return fmt.Errorf("build %s: completing the committed no-op: %w", id, err)
+			}
+			// Genuinely unverified: root recovery below ends it FAILED
+			// interrupted-before-build (nothing was built).
+			m.log().WarnContext(ctx, "host build: committed no-op does not verify", "build", id, "error", err)
 		}
 		if _, err := m.Roots.Recover(ctx, j); err != nil {
 			return fmt.Errorf("build %s: root recovery: %w", id, err)
@@ -444,6 +487,11 @@ func (m *Manager) Recover(ctx context.Context) error {
 			m.materialize(j)
 		}
 	}
+	// Every build recovered: the Manager becomes usable (retention below
+	// runs through the same guarded entry points as the API).
+	m.mu.Lock()
+	m.ready = true
+	m.mu.Unlock()
 	m.retention()
 	return nil
 }

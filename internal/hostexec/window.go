@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/letthemplay/Strata/internal/faultpoint"
 	"github.com/letthemplay/Strata/internal/hostbuild"
 )
 
@@ -166,7 +167,21 @@ type windowInput struct {
 	Sleep    func(time.Duration)
 	Interval time.Duration
 	Bound    time.Duration
+	// Fault is the test-only fault point hit after each observation is
+	// taken and before the window decides whether T2–T4 are all
+	// established (FaultWindowObservation for the realization window;
+	// empty for the resolve window: none). Without the faultinject build
+	// tag faultpoint.Hit is a no-op.
+	Fault string
 }
+
+// FaultWindowObservation is the realization window's in-window fault
+// point (S8-MON6): reached with nixGate held exclusively, after T2, T3 and
+// T4 have been observed and the observation appended, before the
+// completion and bound checks. Nothing of the window is durable there:
+// observations and termination reach evidence only through commit, after
+// exec-after-window and exec-after-build-root.
+const FaultWindowObservation = "exec-window-after-observation"
 
 // observeWindow is §2.1 step 4: observe T2, T3 and T4 every Interval,
 // stopping at the first observation in which all three are established,
@@ -192,6 +207,9 @@ func observeWindow(in windowInput) (out []hostbuild.Observation, interrupted boo
 		t4 := in.Observer.T4(in.Locks)
 		o := hostbuild.Observation{At: in.Now().UTC(), T2: &t2, T3: &t3, T4: &t4}
 		out = append(out, o)
+		if in.Fault != "" {
+			faultpoint.Hit(in.Fault)
+		}
 		if t2.Established && t3.Established && t4.Established {
 			return out, false
 		}

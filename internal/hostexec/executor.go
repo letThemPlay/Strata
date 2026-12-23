@@ -225,6 +225,13 @@ func (x *Executor) preconditions(ctx context.Context, j *buildjournal.Journal, p
 	if c := j.Corrupt(); c != "" {
 		return hostbuild.Root{}, Attested{}, pre("journal corrupt: %s", c)
 	}
+	if err := j.RepairHead(); err != nil {
+		// Refused in this process (R-S slice 3), or head.json's repair
+		// failed (slice 4, which refuses it): not a precondition refusal,
+		// which the workflow records as FAILED: nothing more is written for
+		// this build in this process.
+		return hostbuild.Root{}, Attested{}, fmt.Errorf("preconditions: %w", err)
+	}
 	reg, err := j.Registration()
 	if err != nil {
 		return hostbuild.Root{}, Attested{}, pre("registration: %v", err)
@@ -298,8 +305,15 @@ func (x *Executor) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 	}
 	id := filepath.Base(j.Dir())
 	link, err := x.Roots.IntendBuildRoot(j, root.Path)
+	if errors.Is(err, buildjournal.ErrJournalRefused) {
+		// R-S slice 3: the intent's outcome is indeterminate, or the
+		// journal refuses: not a precondition (the workflow must not
+		// append FAILED after it); the classification is kept (%w).
+		return hostbuild.Classification{}, fmt.Errorf("build root intent: %w", err)
+	}
 	if err != nil {
-		return hostbuild.Classification{}, pre("build root intent: %v", err)
+		// A refusal or a not-committed intent: nothing was written.
+		return hostbuild.Classification{}, fmt.Errorf("%w: build root intent: %w", ErrPrecondition, err)
 	}
 	if link != root.Link {
 		return hostbuild.Classification{}, fmt.Errorf("build root link %s is not the registered %s", link, root.Link)
@@ -319,6 +333,16 @@ func (x *Executor) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 		proc.Abort() // GATE not durable: Nix must not start
 		_, _ = proc.Wait()
 		return hostbuild.Classification{}, fmt.Errorf("journaling GATE (Nix not started): %w", err)
+	}
+	// R-S slice 4, the GATE boundary: the client is released only with
+	// GATE committed and the journal usable (head.json naming GATE). A
+	// committed Append leaves it usable; should it not be, it is repaired
+	// here, and a failed repair aborts the client: the durable GATE is
+	// then settled by recovery (Path B), never released.
+	if err := j.RepairHead(); err != nil {
+		proc.Abort()
+		_, _ = proc.Wait()
+		return hostbuild.Classification{}, fmt.Errorf("GATE committed, head.json not repaired (Nix not started): %w", err)
 	}
 	faultpoint.Hit("gate-after-record")
 
@@ -447,6 +471,7 @@ func (x *Executor) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 		SelfExit: ce != nil && selfExit(ce, reason, &monitor, att.InvocationID, after),
 		Locks:    locks, Now: x.now, Sleep: x.sleep,
 		Interval: or(x.WindowInterval, WindowInterval), Bound: or(x.WindowBound, WindowBound),
+		Fault: FaultWindowObservation,
 	})
 	release()
 	faultpoint.Hit("exec-after-window")
@@ -465,13 +490,23 @@ func (x *Executor) Realize(ctx context.Context, j *buildjournal.Journal, plan *h
 	if t, err := rl(link); err == nil {
 		readlink = t
 	}
+	// S8 C-E3: the client has been reaped (in every path: a shutdown's kill
+	// included), so these post-exit checks are evidence about a stopped
+	// build, not part of it. They don't take the controller's cancellation
+	// (a shutdown would otherwise cancel them before nix-store runs, and the
+	// evidence would lack output.valid). Each Nix process they start stays
+	// bounded by the runner's own per-process timeout (nixexec execSpec:
+	// Runner.Timeout, default 2 minutes, then cmd.WaitDelay); at most three
+	// run (validity; then Verify's validity and roots query). A failed or
+	// timed-out check is recorded as unverified (nil), never as verified.
+	post := context.WithoutCancel(ctx)
 	checkedAt := x.now().UTC()
-	valid, verr := x.Nix.CheckValidity(ctx, root.Path)
+	valid, verr := x.Nix.CheckValidity(post, root.Path)
 	var validP *bool
 	if verr == nil {
 		validP = &valid
 	}
-	verified, rerr := x.Roots.CompleteBuildRoot(ctx, j, root.Path)
+	verified, rerr := x.Roots.CompleteBuildRoot(post, j, root.Path)
 	var verifiedP *bool
 	if rerr == nil {
 		verifiedP = &verified

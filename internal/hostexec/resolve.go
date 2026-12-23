@@ -52,6 +52,15 @@ const InterruptedShutdown = "controller-shutdown"
 // ResolveBound is D9's resolve wait (600 s).
 const ResolveBound = 600 * time.Second
 
+// FaultResolveAfterEvidenceFile is the resolve's fault point between its
+// evidence and its commit point (S8-R10-b; test builds only, a no-op
+// without the faultinject tag): reached after writeImmutable returned —
+// resolution/<n>.json written, its temporary file fsynced, renamed, and the
+// directory fsynced — and before RESOLUTION is appended. A kill there
+// leaves a durable, uncommitted evidence file: never read, never evidence;
+// the attempt has no record and the next one commits n+1 (§9.3).
+const FaultResolveAfterEvidenceFile = "resolve-after-evidence-file"
+
 // ResolutionSchema is the schema of resolution/1.json.
 const ResolutionSchema = "strata-host-build-resolution/1"
 
@@ -126,6 +135,13 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 		// §21 item 9: a resolution of a journal-corrupt build can't be
 		// recorded (nothing is appended after a non-torn invalid record).
 		return Resolution{}, &ResolveError{Code: ResolveNotEstablished, Conditions: []string{"journal-corrupt: its resolution can't be recorded (§21 item 9); admission stays blocked"}}
+	}
+	if err := j.RepairHead(); err != nil {
+		// Refused in this process (R-S slice 3, or a failed head.json
+		// repair, slice 4): nothing is observed or
+		// written; admission stays blocked (journal-refused) until a
+		// restart recovers the build from its files.
+		return Resolution{}, fmt.Errorf("resolve: %w", err)
 	}
 	reg, err := j.Registration()
 	if err != nil {
@@ -273,6 +289,7 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 	if err := writeImmutable(j.Dir(), "resolution", n, data); err != nil {
 		return Resolution{}, err
 	}
+	faultpoint.Hit(FaultResolveAfterEvidenceFile)
 	sum := sha256.Sum256(data)
 	// The commit point: the only record after which roots are released.
 	if _, err := j.Append("RESOLUTION", "resolve", attempt, map[string]any{
@@ -294,8 +311,12 @@ func (x *Executor) Resolve(ctx context.Context, j *buildjournal.Journal, plan *h
 
 // freeNumber is the first n ≥ 1 with neither <sub>/<n>.json nor its
 // temporary file present.
-func freeNumber(dir, sub string) int {
-	for n := 1; ; n++ {
+func freeNumber(dir, sub string) int { return freeNumberFrom(dir, sub, 1) }
+
+// freeNumberFrom is the first n ≥ from with neither <sub>/<n>.json nor its
+// temporary file present.
+func freeNumberFrom(dir, sub string, from int) int {
+	for n := max(from, 1); ; n++ {
 		name := filepath.Join(dir, sub, strconv.Itoa(n)+".json")
 		_, err1 := os.Lstat(name)
 		_, err2 := os.Lstat(name + ".tmp")

@@ -147,6 +147,32 @@ func TestB5VanishedConfirmed(t *testing.T) {
 	}
 }
 
+// TestB5ReappearedRescanned (§9.2 B5 test: "one that reappears with the
+// same start ticks → rescanned"): PID 500 vanishes at its first read and
+// is present again, with the same start ticks, before the second listing.
+// It is scanned anew: carrying the marker, the scan is found (counting it
+// as confirmed gone would give clean).
+func TestB5ReappearedRescanned(t *testing.T) {
+	p := newProc(t)
+	p.add(self, uid, 10, "R", "PATH=/x")
+	p.add(500, uid, 50, "S", "A=1")
+	if err := os.Remove(p.path(500, "status")); err != nil { // vanishes at its first read
+		t.Fatal(err)
+	}
+	s := Scanner{Root: p.root, UID: uid, Self: self, Bound: 10 * time.Second}
+	n := 0
+	s.Now = func() time.Time {
+		n++
+		if n == 3 { // before the second listing: present again, same start ticks
+			p.add(500, uid, 50, "S", "A=1", marker)
+		}
+		return time.Unix(int64(n), 0)
+	}
+	if r := s.Scan(bid); r.Outcome != hostbuild.B5Found || r.Vanished != 1 || r.Confirmed != 0 {
+		t.Errorf("reappeared: %+v", r)
+	}
+}
+
 func TestValidInvocation(t *testing.T) {
 	for s, want := range map[string]bool{
 		strings.Repeat("0a", 16): true, "": false, strings.Repeat("0A", 16): false,

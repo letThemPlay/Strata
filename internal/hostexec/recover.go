@@ -57,6 +57,11 @@ func (x *Executor) Recover(j *buildjournal.Journal) (RecoverResult, error) {
 		// journal-corrupt: never appended to (§12.3); blocks admission.
 		return RecoverResult{Decision: DecisionNone}, nil
 	}
+	if err := j.RepairHead(); err != nil {
+		// Refused in this process (R-S slice 3), or head.json's repair
+		// (adoption of a record beyond it, slice 4) failed.
+		return RecoverResult{}, fmt.Errorf("realization recovery: %w", err)
+	}
 	v := view(j)
 	switch {
 	case v.terminal:
@@ -101,7 +106,11 @@ func (x *Executor) Recover(j *buildjournal.Journal) (RecoverResult, error) {
 			T1:       t1,
 		},
 	}
-	n := int(v.evidenceN) + 1
+	// The first number above any committed one with neither a file nor a
+	// temporary file: a crash between an evidence file's rename and its
+	// EVIDENCE record leaves a file that is never read as evidence (§12.5)
+	// and is kept (5b-8b; it made every startup recovery fail before).
+	n := freeNumberFrom(j.Dir(), "evidence", int(v.evidenceN)+1)
 	c, err := x.commit(j, ev, n)
 	return RecoverResult{Decision: DecisionPathB, Classification: &c, PathB: &pb}, err
 }

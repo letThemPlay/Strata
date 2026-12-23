@@ -3,6 +3,8 @@ package hostexec
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -720,6 +722,13 @@ func TestRecover(t *testing.T) {
 		if got := after(e.j, "GATE"); strings.Join(got, " ") != "GATE PATH_B EVIDENCE TERMINAL STATE" {
 			t.Errorf("records %v", got)
 		}
+		// C-E4: TERMINAL = Classify of the committed Path B evidence file
+		// (read, hash-checked and decoded here, not the in-memory
+		// snapshot): the restart flag set, T1 by Path B, row 2.
+		if ev, c, term := committedTerminal(t, e.j); !ev.ControllerRestartedBeforeEvidenceComplete || ev.Client == nil || ev.Client.T1 == nil ||
+			ev.Client.T1.Path != hostbuild.T1PathB || c.Row != 2 || c.State != term.Str("state") || c.Outcome != term.Str("outcome") {
+			t.Errorf("gate only (B5 clean %v): committed evidence classifies %+v, TERMINAL %v", clean, c, term.Payload)
+		}
 		if len(e.roots.released) != 0 {
 			t.Error("an UNCERTAIN build released roots")
 		}
@@ -758,6 +767,73 @@ func TestRecover(t *testing.T) {
 	r, err := e.x.Recover(j2)
 	if err != nil || r.Decision != DecisionTerminal || !reflect.DeepEqual(*r.Classification, live) {
 		t.Errorf("committed evidence: %+v %v (live %+v)", r, err, live)
+	}
+}
+
+// TestRecoverEvidenceFileWithoutRecord (§12.5 J: "evidence file without
+// EVIDENCE record ignored"; the crash between the snapshot's rename and
+// EVIDENCE): the committed-looking evidence/1.json is never read as
+// evidence; recovery classifies from the journal (GATE, no EVIDENCE: Path
+// B, UNCERTAIN controller-restart), keeps the stray file unchanged and
+// commits its own evidence under another number.
+func TestRecoverEvidenceFileWithoutRecord(t *testing.T) {
+	e := newEnv(t, buildStream(topDrv), 0)
+	if _, err := e.x.Realize(context.Background(), e.j, e.plan); err != nil {
+		t.Fatal(err)
+	}
+	recs := e.j.Records()
+	n := -1
+	for i, r := range recs {
+		if r.Type == "EVIDENCE" {
+			n = i // keep everything before EVIDENCE
+		}
+	}
+	if n < 0 {
+		t.Fatal("no EVIDENCE")
+	}
+	d2 := filepath.Join(t.TempDir(), buildX)
+	copyBuild(t, e.j.Dir(), d2, n)
+	head := fmt.Sprintf(`{"seq":%d,"hash":%q}`, recs[n-1].Seq, recs[n-1].Hash)
+	if err := os.WriteFile(filepath.Join(d2, buildjournal.HeadFile), []byte(head), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stray, err := os.ReadFile(filepath.Join(d2, "evidence", "1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, _, err := buildjournal.Open(d2, e.clk.tick, "boot-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.x.PathB = func(_ string, g *GateRecord) PathBInput {
+		return PathBInput{
+			Gate: g, Invocation: strings.Repeat("22", 16), UnitInvocation: strings.Repeat("22", 16), BootID: "boot-1", OwnCgroupProcs: []int{1}, Self: 1,
+			ClientTicks: func(int) (uint64, error) { return 0, errVanished }, B5: B5Scan{Outcome: hostbuild.B5Clean},
+		}
+	}
+	e.roots.released = nil
+	r, err := e.x.Recover(j2)
+	if err != nil || r.Decision != DecisionPathB || r.Classification.State != hostbuild.StateUncertain ||
+		r.Classification.Outcome != hostbuild.OutcomeControllerRestart {
+		t.Fatalf("an evidence file without EVIDENCE was relied on: %+v %v", r, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(d2, "evidence", "1.json")); !bytes.Equal(got, stray) {
+		t.Error("the stray evidence file was changed")
+	}
+	var ev []buildjournal.Record
+	for _, rec := range j2.Records() {
+		if rec.Type == "EVIDENCE" {
+			ev = append(ev, rec)
+		}
+	}
+	if len(ev) != 1 {
+		t.Fatalf("EVIDENCE records: %d", len(ev))
+	}
+	if num, _ := ev[0].Payload["n"].(int64); num == 1 {
+		t.Errorf("recovery's evidence reused the stray file's number: %+v", ev[0].Payload)
+	}
+	if len(e.roots.released) != 0 {
+		t.Error("an UNCERTAIN build released roots")
 	}
 }
 
@@ -856,5 +932,100 @@ func TestRecoverIgnoresRootIntent(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got[0], got[1]) || got[1].State != hostbuild.StateUncertain {
 		t.Errorf("classification depends on the root intent: %+v vs %+v", got[0], got[1])
+	}
+}
+
+// committedTerminal reads the evidence file the last EVIDENCE record
+// commits, checks its SHA-256 against the record, decodes it with the
+// production decoder and classifies it; it returns that evidence, its
+// classification and the TERMINAL record, which must name the same
+// evidence number.
+func committedTerminal(t *testing.T, j *buildjournal.Journal) (hostbuild.Evidence, hostbuild.Classification, buildjournal.Record) {
+	t.Helper()
+	var evRec, term buildjournal.Record
+	for _, r := range j.Records() {
+		switch r.Type {
+		case "EVIDENCE":
+			evRec = r
+		case "TERMINAL":
+			term = r
+		}
+	}
+	if evRec.Type == "" || term.Type == "" {
+		t.Fatalf("no EVIDENCE or TERMINAL: %v", types(j))
+	}
+	n := fmt.Sprint(evRec.Payload["n"])
+	if fmt.Sprint(term.Payload["evidence"]) != n {
+		t.Fatalf("TERMINAL names evidence %v, EVIDENCE %s", term.Payload["evidence"], n)
+	}
+	data, err := os.ReadFile(filepath.Join(j.Dir(), "evidence", n+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != evRec.Str("sha256") {
+		t.Fatalf("evidence %s does not match its EVIDENCE record", n)
+	}
+	ev, err := hostbuild.DecodeEvidence(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ev, hostbuild.Classify(ev), term
+}
+
+// TestRealizeWindowBoundNotEstablished (S8-MON5, "T2–T4 not established
+// within the 120 s bound → termination not established; not SUCCEEDED"):
+// a realization whose daemon cgroup never idles (the client killed by
+// someone else, so no self-exit: T2 and T3 rest on the cgroup), with T4
+// established or not. Realize keeps observing until its default bound
+// (WindowBound, on the test clock); the committed evidence records the
+// conditions as not established in the termination and in every
+// observation, and TERMINAL = Classify of that file, never SUCCEEDED.
+func TestRealizeWindowBoundNotEstablished(t *testing.T) {
+	cases := []struct {
+		name           string
+		t4             bool
+		state, outcome string
+	}{
+		{"T2 and T3 not established, output valid", true, hostbuild.StateUncertain, hostbuild.OutcomeCompletionNotObserved},
+		{"T2, T3 and T4 not established, output invalid", false, hostbuild.StateUncertain, hostbuild.OutcomeTerminationUnproven},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, buildStream(topDrv), 0)
+			e.nix.proc.exit = nixexec.Exit{Signal: "terminated"}
+			e.obs.procs = func(int) []int { return []int{100, 300, 301} }
+			e.obs.t4 = tc.t4
+			if !tc.t4 {
+				e.nix.valid, e.roots.verified = false, false
+			}
+			c, err := e.x.Realize(context.Background(), e.j, e.plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.State == hostbuild.StateSucceeded || c.State != tc.state || c.Outcome != tc.outcome {
+				t.Fatalf("classification %+v, want %s %s", c, tc.state, tc.outcome)
+			}
+			ev, committed, term := committedTerminal(t, e.j)
+			if committed.State != term.Str("state") || committed.Outcome != term.Str("outcome") || committed.Row != c.Row {
+				t.Errorf("committed evidence classifies %+v, TERMINAL %v, live %+v", committed, term.Payload, c)
+			}
+			tm := ev.Termination
+			if tm == nil || tm.T2 == nil || tm.T3 == nil || tm.T4 == nil || tm.T2.Established || tm.T3.Established || tm.T4.Established != tc.t4 {
+				t.Fatalf("termination %+v", tm)
+			}
+			n := len(ev.Observations)
+			if n < 2 {
+				t.Fatalf("%d observations", n)
+			}
+			span := ev.Observations[n-1].At.Sub(ev.Observations[0].At)
+			if span+WindowInterval <= WindowBound || span > WindowBound {
+				t.Errorf("window span %s: must observe until its bound %s, not beyond", span, WindowBound)
+			}
+			for i, o := range ev.Observations {
+				if o.T2 == nil || o.T3 == nil || o.T2.Established || o.T3.Established {
+					t.Errorf("observation %d established T2/T3: %+v %+v", i, o.T2, o.T3)
+				}
+			}
+		})
 	}
 }

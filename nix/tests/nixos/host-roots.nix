@@ -613,6 +613,93 @@ pkgs.testers.runNixOSTest {
             assert not deletable(p), fp
             print(f"RESULT {fp}: {' '.join(status(bid)['records'])}; recovered={r.get('recovered', False)}")
 
+    # ---- R-S slice 5b: a process kill inside the failed-append cleanup of
+    # ROOT_CREATED (slice 5a) ----
+    # Fault-injection build only: journal-cleanup-<point>:ROOT_CREATED
+    # makes the record's fsync fail (complete line written, not fsynced),
+    # journal-wcleanup-<point>:ROOT_CREATED its write (half the line); the
+    # cleanup runs to <point>, where rootprobe is killed (SIGKILL). The
+    # build already has one committed input root; a foreign build's root
+    # exists too. Same boot.
+    import base64
+
+    def rs5_files(bid):
+        d = f"{STATE}/builds/{bid}"
+        jb = base64.b64decode(hv.succeed(f"base64 -w0 {d}/journal"))
+        qs = hv.succeed(f"cd {d} && for f in journal.append-*.quarantine; do [ -e \"$f\" ] && echo \"$f $(sha256sum < \"$f\" | cut -d' ' -f1)\"; done; true")
+        hd = json.loads(hv.succeed(f"cat {d}/head.json"))["seq"]
+        return jb, dict(l.split() for l in qs.splitlines()), hd
+
+    def rs5_recs(jb):
+        return [json.loads(l.rsplit(b" sha256:", 1)[0]) for l in jb.split(b"\n") if l]
+
+    def rs5_listing(bid):
+        return hv.succeed(f"cd {STATE}/builds/{bid} && find . -type f -print0 | sort -z | xargs -0 sha256sum")
+
+    with subtest("R-S5b roots: process kill in the cleanup of a failed ROOT_CREATED (a second input root) → the committed root stays protected; the second settled by the existing intent rules; the forensic copy registers and releases nothing; foreign roots untouched; a second recovery writes nothing"):
+        for failure, point in (("fsync", "after-read"), ("fsync", "after-quarantine-dirsync"),
+                               ("write", "quarantine-partial"), ("write", "after-truncate")):
+            fp = ("journal-cleanup-" if failure == "fsync" else "journal-wcleanup-") + point + ":ROOT_CREATED"
+            nonce = f"rs5{failure[0]}{point[-8:]}"
+            truncated = point == "after-truncate"
+            fb = new_build(); fpath = output(nonce + "f"); fl = link_of(fb, fpath)
+            assert "error" not in rp(f"register {fb} {fpath}")
+            foreign_before = hv.succeed(f"stat -c '%i %Z %N' {fl}; readlink {AUTO}/{rp(f'autoname {fl}')['name']}")
+            bid = new_build(); gate(bid)
+            p1 = output(nonce + "a"); l1 = link_of(bid, p1)
+            assert "error" not in rp(f"register {bid} {p1}")
+            l1_before = hv.succeed(f"stat -c '%i %Z %N' {l1}; readlink {AUTO}/{rp(f'autoname {l1}')['name']}")
+            p2 = output(nonce + "b"); l2 = link_of(bid, p2)
+            rp(f"register {bid} {p2}", fault=fp, expect_kill=True)
+            assert hv.succeed(f"systemctl show -p ExecMainStatus --value {UNIT}").strip() == "9", "not a SIGKILL"
+            # The state at the kill, from the files (nothing opened yet).
+            jb, qs, hd = rs5_files(bid)
+            lines = jb.split(b"\n")
+            prefix = b"".join(l + b"\n" for l in lines[:hd])
+            attempted = jb[len(prefix):]
+            committed = rs5_recs(prefix)
+            print(f"RESULT RS5-roots {fp} at the kill: head {hd}; {len(attempted)} bytes after s0; copies {sorted(qs)}")
+            assert [r["payload"]["link"] for r in committed if r["type"] == "ROOT_CREATED"] == [l1], committed
+            assert committed[-1]["type"] == "ROOT_INTENT" and committed[-1]["payload"]["link"] == l2, committed[-1]
+            if truncated:
+                assert attempted == b"", attempted
+            elif failure == "fsync":
+                assert attempted.count(b"\n") == 1 and attempted.endswith(b"\n") and rs5_recs(attempted)[0]["type"] == "ROOT_CREATED", attempted
+            else:
+                assert attempted and b"\n" not in attempted and b'"ROOT_CREATED"' in attempted, attempted
+            assert len(qs) == (0 if point == "after-read" else 1), qs
+            # Registered and verified before ROOT_CREATED: both links live.
+            assert hv.succeed(f"readlink {l2}").strip() == p2 and auto_target(l2) == l2
+            assert not deletable(p1), "the committed root stopped protecting at the kill"
+            assert admission(bid)["state"] != "open", admission(bid)
+            # Recovery (a fresh process).
+            rep = recover(bid)
+            r1, r2 = root(rep, l1), root(rep, l2)
+            jb2, qs2, hd2 = rs5_files(bid)
+            recs = rs5_recs(jb2)
+            types2 = [r["type"] for r in recs]
+            adopted = failure == "fsync" and not truncated
+            c2 = [r for r in recs if r["type"] == "ROOT_CREATED" and r["payload"]["link"] == l2]
+            print(f"RESULT RS5-roots {fp} after recovery: r1={r1['state']} r2={r2['state']}/{r2.get('recovered')}; {types2[hd:]}")
+            assert jb2.startswith(prefix), "a record before s0 was lost or rewritten"
+            assert r1["state"] == "created" and not r1.get("recovered"), r1
+            assert r2["state"] == "created" and len(c2) == 1 and c2[0]["payload"]["recovered"] == (not adopted), (r2, c2)
+            if adopted:
+                assert jb2.startswith(prefix + attempted), "the adopted record was rewritten"
+            for t in ("ROOT_FAILED", "ROOTS_RELEASE_INTENT", "ROOTS_RELEASED"):
+                assert t not in types2, (t, types2)
+            assert [r["payload"]["link"] for r in recs if r["type"] == "ROOT_CREATED"].count(l1) == 1
+            assert qs2 == qs, ("the forensic copy changed", qs, qs2)
+            assert hd2 == len(recs), (hd2, len(recs))
+            assert hv.succeed(f"stat -c '%i %Z %N' {l1}; readlink {AUTO}/{rp(f'autoname {l1}')['name']}") == l1_before, "the committed root's link changed"
+            assert not deletable(p1) and not deletable(p2), "a root stopped protecting after recovery"
+            assert hv.succeed(f"stat -c '%i %Z %N' {fl}; readlink {AUTO}/{rp(f'autoname {fl}')['name']}") == foreign_before
+            assert not deletable(fpath)
+            assert admission(bid)["state"] == "busy", admission(bid)
+            before = rs5_listing(bid)
+            recover(bid)
+            assert rs5_listing(bid) == before, "a second recovery wrote"
+
     with subtest("D10: unresolved UNCERTAIN build with no root blocks"):
         bid = new_build(); gate(bid)
         rp(f"append {bid} TERMINAL '{{\"state\":\"UNCERTAIN\",\"outcome\":\"controller-restart\"}}'")
@@ -687,8 +774,17 @@ pkgs.testers.runNixOSTest {
             recover(bid, fault=fp)
             recs = status(bid)["records"]
             durable_released = "ROOTS_RELEASED" in recs
-            a = admission(bid)["state"]
-            assert (a == "open") == durable_released, (fp, recs, a)
+            adm = admission(bid)
+            a = adm["state"]
+            if fp == "journal-after-fsync:ROOTS_RELEASED":
+                # Killed after the record's fsync, before head.json's
+                # update: ROOTS_RELEASED is durable but not yet adopted (the
+                # probe opens the journal without startup recovery), so
+                # admission stays blocked journal-metadata-degraded until
+                # recovery adopts it (R-S slice 4; open only after).
+                assert durable_released and a == "blocked" and adm.get("reason") == "journal-metadata-degraded", (fp, recs, adm)
+            else:
+                assert (a == "open") == durable_released, (fp, recs, a)
             recover(bid)
             assert admission(bid)["state"] == "open" and hv.execute(f"test -L {link}")[0] != 0, fp
             n = len(status(bid)["records"])
@@ -733,13 +829,18 @@ pkgs.testers.runNixOSTest {
             hard_stop(f"recover {bid}", fp, "rel")
             recs = status(bid)["records"]
             link_present = hv.execute(f"test -L {link}")[0] == 0
-            a = admission(bid)["state"]
-            print(f"  after stop at {fp}: records={' '.join(recs)} link={'present' if link_present else 'absent'} admission={a}")
+            adm = admission(bid)
+            a = adm["state"]
+            print(f"  after stop at {fp}: records={' '.join(recs)} link={'present' if link_present else 'absent'} admission={adm}")
             if link_must_be_gone:
                 assert not link_present, f"{fp}: unlink fsynced but the link came back"
             assert ("ROOTS_RELEASED" in recs) == released_durable or not released_durable, recs
             if released_durable:
-                assert "ROOTS_RELEASED" in recs and a == "open", (recs, a)
+                # Durable but not yet adopted (head.json one behind; the
+                # probe opens without startup recovery): blocked
+                # journal-metadata-degraded until recovery adopts it, then
+                # open (R-S slice 4).
+                assert "ROOTS_RELEASED" in recs and a == "blocked" and adm.get("reason") == "journal-metadata-degraded", (recs, adm)
             else:
                 assert a == "blocked", a
             recover(bid)

@@ -15,12 +15,15 @@
 //	execprobe [flags] recover ID
 //	execprobe [flags] status ID
 //	execprobe [flags] admission
+//	execprobe [flags] classify EVIDENCE.json SHA256
 //	execprobe build-gate ...   (the start gate's process)
 package main
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -153,6 +156,32 @@ func main() {
 		adm, err := m.Admission(all())
 		report(err)
 		out["admission"] = adm
+	case "classify":
+		// Read-only: an evidence file checked against the SHA-256 its
+		// EVIDENCE record commits, decoded by the production decoder and
+		// classified by the production classifier (S8-MON2's VM check;
+		// independent of the executor's own TERMINAL).
+		if len(a) != 3 {
+			fail("usage: classify EVIDENCE.json SHA256")
+		}
+		data, err := os.ReadFile(a[1])
+		if err != nil {
+			fail(err.Error())
+		}
+		sum := sha256.Sum256(data)
+		out["sha256"] = hex.EncodeToString(sum[:])
+		if out["sha256"] != a[2] {
+			out["error"] = "sha256 mismatch"
+			break
+		}
+		ev, err := hostbuild.DecodeEvidence(data)
+		if err != nil {
+			out["error"] = "decode: " + err.Error()
+			break
+		}
+		out["classification"] = hostbuild.Classify(ev)
+		out["monitor"] = ev.Monitor
+		out["killReason"] = ev.KillReason
 	default:
 		fail("unknown command " + a[0])
 	}

@@ -290,6 +290,10 @@
             inherit self pkgs;
             production = true;
           };
+          nixos-host-boot = import ./nix/tests/nixos/host-build.nix {
+            inherit self pkgs;
+            boot = true;
+          };
           nixos-eval-isolation = import ./nix/tests/nixos/eval-isolation.nix { inherit self pkgs; };
           nixos-nic-names = import ./nix/tests/nixos/nic-names.nix { inherit self pkgs; };
 

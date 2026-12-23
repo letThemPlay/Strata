@@ -286,3 +286,55 @@ func TestDurabilityStates(t *testing.T) {
 		}
 	})
 }
+
+// TestAppendFaultInjection: the test-only fault hook fails Append exactly
+// at its stage: before-write leaves the file and the records unchanged
+// (not committed); after-commit returns an error for a record that is
+// durable (and replayed at reopen, head.json one behind); removed, Append
+// is unchanged.
+func TestAppendFaultInjection(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), id)
+	j, err := Create(dir, Registration{BuildID: id, OutPath: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x"}, time.Now, "boot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected")
+	stage := FaultBeforeWrite
+	restore := SetAppendFaultForTest(func(d, typ, s string) error {
+		if d == dir && typ == "STATE" && s == stage {
+			return injected
+		}
+		return nil
+	})
+	defer restore()
+	before, _ := os.ReadFile(filepath.Join(dir, JournalFile))
+	if _, err := j.Append("STATE", "s", 0, map[string]any{"to": "X"}); !errors.Is(err, injected) {
+		t.Fatalf("before-write: %v", err)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, JournalFile))
+	if !bytes.Equal(before, after) || len(j.Records()) != 0 {
+		t.Fatalf("before-write wrote: %d records", len(j.Records()))
+	}
+	stage = FaultAfterCommit
+	rec, err := j.Append("STATE", "s", 0, map[string]any{"to": "Y"})
+	if !errors.Is(err, injected) || rec.Seq != 1 || len(j.Records()) != 1 {
+		t.Fatalf("after-commit: %v %+v %d", err, rec, len(j.Records()))
+	}
+	restore()
+	// R-S slice 3: the post-fsync failure refused the object; a later
+	// append writes nothing. (Before slice 3 it succeeded.)
+	mid, _ := os.ReadFile(filepath.Join(dir, JournalFile))
+	if _, err := j.Append("STATE", "s", 0, map[string]any{"to": "Z"}); !errors.Is(err, ErrJournalRefused) {
+		t.Fatalf("after refusal: %v", err)
+	}
+	if end, _ := os.ReadFile(filepath.Join(dir, JournalFile)); !bytes.Equal(mid, end) || j.State() != StateRefused {
+		t.Fatalf("refused append wrote or state %v", j.State())
+	}
+	j2, _, err := Open(dir, time.Now, "boot")
+	if err != nil || len(j2.Records()) != 1 || j2.Corrupt() != "" || j2.State() != StateMetadataDegraded {
+		t.Fatalf("reopen: %v %d %q %v", err, len(j2.Records()), j2.Corrupt(), j2.State())
+	}
+	if _, err := j2.Append("STATE", "s", 0, map[string]any{"to": "Z"}); err != nil || j2.State() != StateUsable {
+		t.Fatalf("append after reopen: %v %v", err, j2.State())
+	}
+}

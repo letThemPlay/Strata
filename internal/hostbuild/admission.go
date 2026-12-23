@@ -15,6 +15,8 @@ const (
 	ReasonUnresolvedUncertain      = "unresolved-uncertain"
 	ReasonResolutionReleasePending = "resolution-release-pending"
 	ReasonJournalCorrupt           = "journal-corrupt"
+	ReasonJournalRefused           = "journal-refused"
+	ReasonJournalDegraded          = "journal-metadata-degraded"
 )
 
 // Refusal codes for a create request (§13.2).
@@ -40,6 +42,17 @@ type BuildStatus struct {
 	// JournalCorrupt is true when the journal failed verification with
 	// valid records after an invalid one (§12.3).
 	JournalCorrupt bool
+	// JournalRefused is true when the build's journal object refuses every
+	// append in this process (R-S slice 3: an indeterminate append outcome
+	// or a size drift). It is in-process state, never persisted: a new
+	// process opens the journal afresh from its files. Distinct from
+	// JournalCorrupt (a property of the files) and from JournalDegraded.
+	JournalRefused bool
+	// JournalDegraded is true when the build's journal has a valid record
+	// beyond head.json not yet adopted (metadata-degraded, R-S slice 4).
+	// Startup recovery adopts it before the Manager serves anything, so
+	// this is not expected to be observed; should it be, it blocks.
+	JournalDegraded bool
 }
 
 // Admission is the D10 decision for the build execution domain.
@@ -71,7 +84,12 @@ var ErrInvalidBuildStatus = errors.New("invalid build status")
 //  1. no build is in progress → otherwise busy;
 //  2. no unresolved UNCERTAIN build exists, whatever its T1–T4 status →
 //     otherwise blocked (refused-orphan-build);
-//  3. no journal is journal-corrupt → otherwise blocked.
+//  3. no journal is journal-corrupt → otherwise blocked;
+//  0. no journal is refused in this process → otherwise blocked
+//     (journal-refused), checked before every other condition and
+//     whatever the build's state (pending, in progress, terminal,
+//     uncertain, resolved): its records can't be trusted to be complete,
+//     and nothing more can be recorded for it until a restart.
 //
 // A blocking UNCERTAIN build stops blocking only when its resolution has
 // completed: RESOLUTION and then ROOTS_RELEASED journaled. Nothing else
@@ -89,6 +107,18 @@ func Admit(builds []BuildStatus) (Admission, error) {
 	for _, b := range sorted {
 		if err := validateStatus(b); err != nil {
 			return Admission{}, err
+		}
+	}
+	// Condition 0: a refused journal blocks, whatever its state; so does
+	// one whose head.json lags (not yet adopted, R-S slice 4).
+	for _, b := range sorted {
+		if b.JournalRefused {
+			return Admission{State: AdmissionBlocked, BlockingBuild: b.ID, Reason: ReasonJournalRefused}, nil
+		}
+	}
+	for _, b := range sorted {
+		if b.JournalDegraded {
+			return Admission{State: AdmissionBlocked, BlockingBuild: b.ID, Reason: ReasonJournalDegraded}, nil
 		}
 	}
 	// Condition 1.
@@ -123,8 +153,8 @@ func validateStatus(b BuildStatus) error {
 	if b.ID == "" {
 		return fmt.Errorf("%w: empty build ID", ErrInvalidBuildStatus)
 	}
-	if b.JournalCorrupt {
-		return nil // its other fields are not trusted
+	if b.JournalCorrupt || b.JournalRefused || b.JournalDegraded {
+		return nil // its other fields are not trusted; it blocks
 	}
 	switch b.State {
 	case StatePending, StateValidating, StatePlanning, StateBuilding:

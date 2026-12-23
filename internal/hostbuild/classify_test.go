@@ -1,6 +1,7 @@
 package hostbuild
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/rand"
 	"reflect"
@@ -216,6 +217,115 @@ func TestClassifierC10(t *testing.T) {
 	}
 }
 
+// TestClassifierRequiredFieldsRow1 (S8-MON10, "each required field
+// removed → row 1"): every required field that missingEvidence checks is
+// removed on its own, from a complete fixture of each evidence path it
+// applies to (Path A succeeded and failed, Path B established and not,
+// no path), and the real classifier must give row 1 (UNCERTAIN
+// evidence-incomplete) with exactly that check's reason. A combined
+// removal never stands in for an individual one. The final loop shows
+// every required-field check of missingEvidence was reached.
+func TestClassifierRequiredFieldsRow1(t *testing.T) {
+	pathB := func(established bool) func() Evidence {
+		return func() Evidence {
+			e := success()
+			if established {
+				e.Client.T1 = &T1{Path: T1PathB, PathB: &PathB{Established: true, B5: B5Clean}}
+			} else {
+				e.Client.T1 = &T1{Path: T1PathB, PathB: &PathB{B5: B5Ambiguous}}
+			}
+			return e
+		}
+	}
+	noPath := func() Evidence { e := failedBuild(); e.Client.T1 = &T1{Path: T1PathNone}; return e }
+	pathA := map[string]func() Evidence{"Path A succeeded": success, "Path A failed": failedBuild}
+	pathBs := map[string]func() Evidence{"Path B established": pathB(true), "Path B not established": pathB(false)}
+	all := map[string]func() Evidence{"no path": noPath}
+	for _, m := range []map[string]func() Evidence{pathA, pathBs} {
+		for k, v := range m {
+			all[k] = v
+		}
+	}
+	const ambiguousTermination = "termination: ambiguous (differs from the final observation)"
+	last := func(e *Evidence) *Observation { return &e.Observations[len(e.Observations)-1] }
+	cases := []struct {
+		field  string
+		bases  map[string]func() Evidence
+		remove func(*Evidence)
+		reason string
+	}{
+		{"schema", all, func(e *Evidence) { e.Schema = "" }, "schema"},
+		{"committedAt", all, func(e *Evidence) { e.CommittedAt = time.Time{} }, "committedAt"},
+		{"controllerInvocation", all, func(e *Evidence) { e.ControllerInvocation = "" }, "controllerInvocation"},
+		{"bootId", all, func(e *Evidence) { e.BootID = "" }, "bootId"},
+		{"client", all, func(e *Evidence) { e.Client = nil }, "client"},
+		{"client.t1", all, func(e *Evidence) { e.Client.T1 = nil }, "client.t1"},
+		{"client.t1.path", all, func(e *Evidence) { e.Client.T1.Path = "" }, "client.t1.path"},
+		{"client.t1.exit", pathA, func(e *Evidence) { e.Client.T1.Exit = nil }, "client.t1.exit"},
+		{"client.t1.exit.code", pathA, func(e *Evidence) { e.Client.T1.Exit.Code = nil }, "client.t1.exit: ambiguous (need exactly one of code and signal)"},
+		{"client.t1.pathB", pathBs, func(e *Evidence) { e.Client.T1.PathB = nil }, "client.t1.pathB"},
+		{"client.t1.pathB.b5", pathBs, func(e *Evidence) { e.Client.T1.PathB.B5 = "" }, "client.t1.pathB.b5"},
+		{"monitor", all, func(e *Evidence) { e.Monitor = nil }, "monitor"},
+		{"monitor.status", all, func(e *Evidence) { e.Monitor.Status = "" }, "monitor.status"},
+		{"monitor.buildStarts", all, func(e *Evidence) { e.Monitor.BuildStarts = nil }, "monitor.buildStarts"},
+		{"monitor.unbalancedStarts", all, func(e *Evidence) { e.Monitor.UnbalancedStarts = nil }, "monitor.unbalancedStarts"},
+		{"monitor.missingListMatches", all, func(e *Evidence) { e.Monitor.MissingListMatches = nil }, "monitor.missingListMatches"},
+		{"termination", all, func(e *Evidence) { e.Termination = nil }, "termination"},
+		{"termination.t2", all, func(e *Evidence) { e.Termination.T2 = nil }, "termination.t2"},
+		{"termination.t3", all, func(e *Evidence) { e.Termination.T3 = nil }, "termination.t3"},
+		{"termination.t4", all, func(e *Evidence) { e.Termination.T4 = nil }, "termination.t4"},
+		{"observations", all, func(e *Evidence) { e.Observations = nil }, "observations"},
+		{"observations[last].at", all, func(e *Evidence) { last(e).At = time.Time{} }, ambiguousTermination},
+		{"observations[last].t2", all, func(e *Evidence) { last(e).T2 = nil }, ambiguousTermination},
+		{"observations[last].t3", all, func(e *Evidence) { last(e).T3 = nil }, ambiguousTermination},
+		{"observations[last].t4", all, func(e *Evidence) { last(e).T4 = nil }, ambiguousTermination},
+		{"daemonInvocation", all, func(e *Evidence) { e.DaemonInvocation = nil }, "daemonInvocation"},
+		{"daemonInvocation.beforeStart", all, func(e *Evidence) { e.DaemonInvocation.BeforeStart = "" }, "daemonInvocation"},
+		{"daemonInvocation.afterExit", all, func(e *Evidence) { e.DaemonInvocation.AfterExit = "" }, "daemonInvocation"},
+		{"output", all, func(e *Evidence) { e.Output = nil }, "output"},
+		{"output.printedRoot", all, func(e *Evidence) { e.Output.PrintedRoot = nil }, "output.printedRoot"},
+		{"output.readlink", all, func(e *Evidence) { e.Output.Readlink = nil }, "output.readlink"},
+		{"output.valid", all, func(e *Evidence) { e.Output.Valid = nil }, "output.valid"},
+		{"output.checkedAt", all, func(e *Evidence) { e.Output.CheckedAt = time.Time{} }, "output.checkedAt"},
+		{"root", all, func(e *Evidence) { e.Root = nil }, "root.verified"},
+		{"root.verified", all, func(e *Evidence) { e.Root.Verified = nil }, "root.verified"},
+		{"root.link", all, func(e *Evidence) { e.Root.Link = "" }, "root: expected link or path not recorded"},
+		{"root.path", all, func(e *Evidence) { e.Root.Path = "" }, "root: expected link or path not recorded"},
+	}
+	reached := map[string]bool{}
+	for _, c := range cases {
+		for name, base := range c.bases {
+			e := base()
+			if got := Classify(e); got.Row == 1 {
+				t.Fatalf("%s: the complete fixture is row 1: %v", name, got.Reasons)
+			}
+			c.remove(&e)
+			got := Classify(e)
+			if got.Row != 1 || got.State != StateUncertain || got.Outcome != OutcomeEvidenceIncomplete ||
+				len(got.Reasons) != 1 || got.Reasons[0] != c.reason {
+				t.Errorf("%s removed (%s): Classify = row %d %s %s %q, want row 1 with reason %q",
+					c.field, name, got.Row, got.State, got.Outcome, got.Reasons, c.reason)
+				continue
+			}
+			reached[c.reason] = true
+		}
+	}
+	// Every required-field check of missingEvidence (the ambiguity checks
+	// are TestClassifierC10's).
+	for _, reason := range []string{
+		"schema", "committedAt", "controllerInvocation", "bootId", "client", "client.t1", "client.t1.path",
+		"client.t1.exit", "client.t1.exit: ambiguous (need exactly one of code and signal)", "client.t1.pathB", "client.t1.pathB.b5",
+		"monitor", "monitor.status", "monitor.buildStarts", "monitor.unbalancedStarts", "monitor.missingListMatches",
+		"termination", "termination.t2", "termination.t3", "termination.t4", "observations", ambiguousTermination,
+		"daemonInvocation", "output", "output.printedRoot", "output.readlink", "output.valid", "output.checkedAt",
+		"root.verified", "root: expected link or path not recorded",
+	} {
+		if !reached[reason] {
+			t.Errorf("required-field check %q never reached by a single removal", reason)
+		}
+	}
+}
+
 // TestClassifierRows reaches every row of the table at least once.
 func TestClassifierRows(t *testing.T) {
 	cases := []struct {
@@ -348,35 +458,63 @@ func randomEvidence(r *rand.Rand) Evidence {
 	return e
 }
 
+// propertySamples is TestClassifierProperties' sample size (seed 5).
+const propertySamples = 200000
+
 // TestClassifierProperties checks the safety invariants of §2 over a large
-// random sample, and E8: classification is a function of the committed
-// evidence alone, so the live path (in-memory evidence), the recovery path
-// (evidence re-read from its committed bytes) and the resolve status
-// display (the same bytes, decoded again) agree.
+// random sample (seed 5, reproducible), and:
+//
+//   - E8 (C-E8), for every sample, row 1 included: the production encoding
+//     decodes with the production decoder, re-encodes to the same bytes
+//     (the persisted representation is stable), and classifies exactly as
+//     before. Classification is a function of the committed evidence
+//     alone, so the live path (in-memory evidence), the recovery path
+//     (evidence re-read from its committed bytes) and the record view (the
+//     same bytes, decoded again) agree.
+//   - The restart-flag rule (C-E4): with the flag set the result is row 2,
+//     UNCERTAIN controller-restart, whatever else the evidence says, Path B
+//     evidence included.
 func TestClassifierProperties(t *testing.T) {
 	r := rand.New(rand.NewSource(5)) //nolint:gosec // Reproducible test sample, not security.
-	rows := map[int]int{}
-	for i := 0; i < 200000; i++ {
+	rows, tripRows := map[int]int{}, map[int]int{}
+	flagged, flaggedPathB, pathB := 0, 0, 0
+	for i := 0; i < propertySamples; i++ {
 		e := randomEvidence(r)
 		c := Classify(e)
 		rows[c.Row]++
+		isPathB := e.Client != nil && e.Client.T1 != nil && e.Client.T1.Path == T1PathB
+		if isPathB {
+			pathB++
+		}
 
-		// E8.
-		if i%10 == 0 && c.Row != 1 {
-			data, err := EncodeEvidence(e)
-			if err != nil {
-				t.Fatal(err)
+		// The restart-flag rule (C-E4).
+		if e.ControllerRestartedBeforeEvidenceComplete {
+			flagged++
+			if isPathB {
+				flaggedPathB++
 			}
-			for path := 0; path < 2; path++ {
-				d, err := DecodeEvidence(data)
-				if err != nil {
-					t.Fatalf("decode: %v", err)
-				}
-				if got := Classify(d); !reflect.DeepEqual(got, c) {
-					t.Fatalf("E8: classification differs after a round trip: %+v vs %+v\n%s", got, c, data)
-				}
+			if c.Row != 2 || c.State != StateUncertain || c.Outcome != OutcomeControllerRestart {
+				t.Fatalf("restart flag set: Classify = %+v, want row 2 UNCERTAIN controller-restart", c)
 			}
 		}
+
+		// E8 (C-E8).
+		data, err := EncodeEvidence(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := DecodeEvidence(data)
+		if err != nil {
+			t.Fatalf("E8: decode: %v\n%s", err, data)
+		}
+		again, err := EncodeEvidence(d)
+		if err != nil || !bytes.Equal(again, data) {
+			t.Fatalf("E8: the decoded evidence re-encodes differently (%v):\n%s\n%s", err, data, again)
+		}
+		if got := Classify(d); !reflect.DeepEqual(got, c) {
+			t.Fatalf("E8: classification differs after a round trip: %+v vs %+v\n%s", got, c, data)
+		}
+		tripRows[c.Row]++
 
 		if !reflect.DeepEqual(Classify(e), c) {
 			t.Fatal("Classify is not deterministic")
@@ -402,8 +540,12 @@ func TestClassifierProperties(t *testing.T) {
 		}
 	}
 	for row := 1; row <= 12; row++ {
-		if rows[row] == 0 {
-			t.Errorf("row %d never reached by the sample", row)
+		if rows[row] == 0 || tripRows[row] != rows[row] {
+			t.Errorf("row %d: %d samples, %d round trips", row, rows[row], tripRows[row])
 		}
 	}
+	if flagged == 0 || flaggedPathB == 0 || pathB == 0 {
+		t.Errorf("sample lacks restart-flag (%d), flagged Path B (%d) or Path B (%d) evidence", flagged, flaggedPathB, pathB)
+	}
+	t.Logf("%d samples, all round-tripped; rows %v; Path B %d; restart flag %d (Path B %d)", propertySamples, rows, pathB, flagged, flaggedPathB)
 }

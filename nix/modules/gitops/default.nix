@@ -318,6 +318,17 @@ in
           ExecStart = "${lib.getExe' cfg.package "strata-controller"} run --config ${controllerConfig} --state-dir /var/lib/strata-controller --credentials %d";
           Restart = "on-failure";
           RestartSec = 10;
+          # A stop's SIGTERM goes to the controller only; it ends its own
+          # children (the host build client through the executor's
+          # shutdown kill, git's process group, nix-store queries). With
+          # control-group, systemd also SIGTERMed the build client, which
+          # could exit before the controller recorded the shutdown (an
+          # ordinary FAILED instead of UNCERTAIN monitor-interrupted:
+          # implementation notes, "S8 follow-up: graceful-shutdown /
+          # client-exit race"). systemd's SIGKILL (stop timeout, or any
+          # process left after the controller exits) still reaches the
+          # whole cgroup.
+          KillMode = "mixed";
           Sockets = [ "strata-controller.socket" ];
           StateDirectory = "strata-controller";
           StateDirectoryMode = "0700";

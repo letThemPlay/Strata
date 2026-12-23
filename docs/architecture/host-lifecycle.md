@@ -684,7 +684,10 @@ SHA-256 of the exact bytes of `<body>`.
   `prev` is the SHA-256 of `registration.json`, which binds the journal to
   its registration.
 - `head.json` (`{seq, hash}`) is rewritten atomically after each append
-  has been fsynced.
+  has been fsynced. (Host builds, R-S slice 4: an append is reported
+  committed only once `head.json` names it; a record one beyond
+  `head.json` found at startup is adopted, with `head.json` repaired,
+  before recovery continues; host-build implementation notes.)
 
 | Damage | Detected by |
 |---|---|
@@ -709,6 +712,16 @@ ends in LF, has the `<body> sha256:<hex>` form, its hash matches, and its
   truncated to the offset (`ftruncate`, fsync).
 - If valid records follow an invalid one, it isn't a torn tail. Nothing
   is truncated, and the deployment's outcome is `unknown`.
+
+(Host builds, R-S slices 5a and 5b: an append whose record write or fsync
+fails is cleaned up in process, with a forensic copy
+`journal.append-<seq>-<ns>.quarantine` of the removed bytes; if that
+cleanup is interrupted, recovery uses only the rules above (a complete
+record one beyond `head.json` is adopted, a partial one is a torn tail).
+Forensic copies are never read by recovery. The interrupted cleanup was
+tested with same-boot process kills and VM reboots in fault-injection
+builds; physical power loss is not tested. Host-build implementation
+notes, "R-S slice 5a" and "R-S slice 5b".)
 
 Appends only happen after recovery has established that the file ends
 with LF at the expected offset. The writer keeps the expected file size

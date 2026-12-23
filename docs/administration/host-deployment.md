@@ -155,7 +155,19 @@ controller stops between the two, it finishes the release when it starts.
 For automation, use `--json` (standard output is then only the build's
 record) and its fields, never the text: `state` (the outcome), `outcome`,
 `rootRelease` (`pending`, `complete`, `incomplete`, `withheld`), `settled`
-(the operation is finished) and `rootReports` (each root's state):
+(the operation is finished), `completion` and `rootReports` (each root's
+state).
+
+`completion` is present only as `"pending"`: a `STATE` record has moved
+the build to `SUCCEEDED` or `FAILED`, but its `TERMINAL` record is not yet
+journaled (for example, the append failed after a committed no-op). The
+outcome is then **not final**: `outcome` and `completedAt` are empty,
+`settled` is false, the build still blocks new builds (`busy`, or
+`journal-refused` when the failed append left its journal refused, below)
+and it is never the configuration's `lastSucceeded`. Startup recovery completes it.
+`strata host show` and `history` mark such a state with `*`; `--wait`
+keeps waiting. Treat `state` as an outcome only when `completion` is
+absent:
 
 ```sh
 rec=$(strata host build --wait --json); rc=$?
@@ -183,12 +195,39 @@ not a build result"); the connection or the controller fails; you
 interrupt it; or the root release can't progress in this controller run
 (below). A timeout is never exit 1.
 
+**When a journal write fails (`journal-refused`).** If a write to a
+build's journal fails in a way that can't prove whether the record was
+stored (a write or fsync error, `head.json` not replaceable, or the file
+changed size behind the controller), the controller stops recording
+anything for that build in this run: no compensating `FAILED` record, no
+root removed or created, no resolve or recover-root for it, and the
+journal files are left as they are. New builds are refused
+(`refused-orphan-build`, admission reason `journal-refused`) whatever the
+build's state. `strata host show` prints `Journal: REFUSED …`
+(`--json`: `journal: {state: "refused", reason}`; not stored in
+`record.json`), and `--wait` stops (exit 2) rather than report a result.
+Fix the cause (for example free disk space), then restart the
+controller: startup recovery reads the build from its files and settles
+it. After a crash between a record's write and its head file's update,
+startup recovery adopts that record (it checks it, flushes the journal
+and repairs `head.json`; nothing is rewritten or recorded twice) before
+anything else. If that repair fails, recovery stops and host builds stay
+unavailable until a restart repairs it (look for "adopting the journal
+record beyond head.json" in the controller's log, and fix the cause, for
+example a full disk). `journal: {state: "metadata-degraded"}` (a record
+not yet adopted) is therefore not expected while the controller serves;
+should it appear, it blocks admission (`journal-metadata-degraded`).
+(Before R-S slice 4 it was informational and blocked nothing.) `corrupt`
+is `journal-corrupt` as before.
+
 **When a root release fails.** The release runs after the outcome and
 records itself in the build's journal. If that write fails (a full or
-failing disk), the outcome stays what it is, the release stays `pending`,
-nothing claims it completed, and new builds are still admitted (an
-`UNCERTAIN` build's resolution release keeps admission blocked, as
-always). `strata host show` adds a `Release:` line (`--json`:
+failing disk), the outcome stays what it is, the release stays `pending`
+and nothing claims it completed. Such a failure also leaves the build's
+journal **refused** for the rest of the controller run (below), so new
+builds are blocked (`journal-refused`) until the controller restarts and
+its startup recovery completes the release. (Before R-S slice 3 new
+builds were still admitted here.) `strata host show` adds a `Release:` line (`--json`:
 `rootReleaseDiagnostic`) with what this controller run knows; it isn't
 stored, because the journal may be what failed:
 

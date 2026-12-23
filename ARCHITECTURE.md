@@ -1307,6 +1307,29 @@ outcomes"). Host deployment comes first: storage declared through NixOS
     https and ssh protocols, no hooks; the branch is fetched into a bare
     repository; the token is passed in the environment, never as an
     argument.
+  - **Interruption and lock files** (amendment, M3 host-build work): git
+    runs as the leader of its own process group, with automatic
+    maintenance in the foreground (`--no-auto-maintenance` on the fetch,
+    then `git maintenance run --auto --no-detach` as a step of its own).
+    A cancelled or timed-out command's group is sent SIGTERM (git then
+    removes its lock files), SIGKILL after 5 s, and is waited for at most
+    5 s more; an interrupted command is an error (`git operation
+    interrupted`), never a result. Before changing the repository the
+    controller proves it alone uses it: an exclusive `flock` on
+    `repo.git.owner`, held for the process's lifetime, and an exclusive
+    `flock` on `repo.git.inflight`, a shared lock on which every changing
+    git process and its descendants inherit, so it is granted only when
+    none of them (of this or an earlier controller) still runs. Each
+    changing operation is recorded in `repo.git.op` (fsynced) before it
+    starts and removed only after it exited by itself. Lock files are
+    removed only when that record shows an interrupted operation and each
+    one is a lock file that operation can leave (a fixed list per
+    operation, e.g. `HEAD.lock`, `refs/heads/BRANCH.lock` for a fetch),
+    a regular file of the controller's user, no older than the operation;
+    removing such a file abandons an uncommitted change. Anything else is
+    refused (`the repository is locked`), with nothing removed, for an
+    operator to resolve. Previously the controller's shutdown SIGKILLed
+    git, which could leave `HEAD.lock` and stop every later sync.
   - **Trust:** the commit to be evaluated must be signed by one of
     `trustedSigners` (`git verify-commit`, SSH signatures); once a commit is
     applied, later commits must descend from it (`merge-base

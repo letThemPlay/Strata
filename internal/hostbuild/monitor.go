@@ -259,7 +259,7 @@ func (m *StreamMonitor) start(obj map[string]any) error {
 	if !validLevel(obj["level"]) {
 		return fmt.Errorf("start record with invalid level")
 	}
-	typ, ok := jsonInt(obj["type"])
+	typ, ok := jsonActivityType(obj["type"])
 	if !ok {
 		return fmt.Errorf("start record with invalid type")
 	}
@@ -275,9 +275,9 @@ func (m *StreamMonitor) start(obj map[string]any) error {
 	if _, dup := m.open[id]; dup {
 		return fmt.Errorf("activity %d started twice", id)
 	}
-	m.open[id] = int(typ)
+	m.open[id] = typ
 
-	if !m.allowed[int(typ)] {
+	if !m.allowed[typ] {
 		m.violate("activity type %d not permitted", typ)
 	}
 	if typ == actBuild {
@@ -338,7 +338,7 @@ func (m *StreamMonitor) result(obj map[string]any) error {
 	if !ok {
 		return fmt.Errorf("result record with invalid id")
 	}
-	if _, ok := jsonInt(obj["type"]); !ok {
+	if !jsonIsInt(obj["type"]) {
 		return fmt.Errorf("result record with invalid type")
 	}
 	if withFields {
@@ -363,7 +363,7 @@ func validFields(fields []any) bool {
 		if _, ok := f.(string); ok {
 			continue
 		}
-		if _, ok := jsonInt(f); ok {
+		if jsonIsInt(f) {
 			continue
 		}
 		if _, ok := jsonUint(f); ok {

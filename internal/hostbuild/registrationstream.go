@@ -76,18 +76,18 @@ func CheckRegistrationStream(lines [][]byte, exitCode int, complete bool) error 
 			if _, ok := obj["text"].(string); !ok {
 				return bad("line %d: text is not a string", i+1)
 			}
-			typ, ok := jsonInt(obj["type"])
-			if !ok || !want[int(typ)] {
+			typ, ok := jsonActivityType(obj["type"])
+			if !ok || !want[typ] {
 				return bad("line %d: activity type %v not permitted", i+1, obj["type"])
 			}
 			if _, dup := open[id]; dup {
 				return bad("line %d: activity %d started twice", i+1, id)
 			}
-			seen[int(typ)]++
-			if seen[int(typ)] > 1 {
+			seen[typ]++
+			if seen[typ] > 1 {
 				return bad("line %d: activity type %d repeated", i+1, typ)
 			}
-			open[id] = int(typ)
+			open[id] = typ
 		case "stop":
 			if !keysExactly(obj, "action", "id") {
 				return bad("line %d: stop with keys %v", i+1, sortedKeys(obj))

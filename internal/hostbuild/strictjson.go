@@ -103,6 +103,23 @@ func keysExactly(obj map[string]any, keys ...string) bool {
 	return true
 }
 
+// jsonActivityType returns v as a Nix activity type: an integer in the
+// int32 range (Nix's activity types are small enum values). A value
+// outside that range is refused, never converted, so no platform's int
+// width can wrap it onto a permitted type (for example 2^32+105 onto
+// 105 with a 32-bit int).
+func jsonActivityType(v any) (int, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	i, err := strconv.ParseInt(n.String(), 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int(i), true
+}
+
 // jsonUint returns v as a non-negative integer that fits in uint64.
 func jsonUint(v any) (uint64, bool) {
 	n, ok := v.(json.Number)
@@ -113,12 +130,12 @@ func jsonUint(v any) (uint64, bool) {
 	return u, err == nil
 }
 
-// jsonInt returns v as an integer that fits in int64.
-func jsonInt(v any) (int64, bool) {
+// jsonIsInt reports whether v is an integer that fits in int64.
+func jsonIsInt(v any) bool {
 	n, ok := v.(json.Number)
 	if !ok {
-		return 0, false
+		return false
 	}
-	i, err := strconv.ParseInt(n.String(), 10, 64)
-	return i, err == nil
+	_, err := strconv.ParseInt(n.String(), 10, 64)
+	return err == nil
 }

@@ -630,3 +630,97 @@ func TestIncludeCases(t *testing.T) {
 		t.Error("NIX_CONFIG_HOME not explicitly forbidden")
 	}
 }
+
+// TestProduceUserFiles (S5 A03): user-file candidates, absent or present,
+// are tracked as sources in Nix's order, and the derived values are the
+// daemon binary's own resolution (its `nix config show`), never merged by
+// the producer from the files. The pinned Nix 2.35.6 applies nix.conf,
+// then the user files in reverse candidate order (globals.cc:111-136); a
+// later plain setting replaces, `extra-` appends (configuration.cc:27-42).
+// The fake's config show plays that binary; the VM test runs the real one.
+func TestProduceUserFiles(t *testing.T) {
+	old := baseCtime()
+	const home = "trusted-users = a03-override\nextra-experimental-features = ca-derivations\n"
+	const xdg = "extra-trusted-users = a03-xdg\n"
+	withHome := func(f *fakeSys) {
+		f.files["/root/.config"] = &fakeNode{mode: fs.ModeDir, ctimeNs: old}
+		f.files["/root/.config/nix"] = &fakeNode{mode: fs.ModeDir, ctimeNs: old}
+		f.files["/root/.config/nix/nix.conf"] = &fakeNode{data: home, ctimeNs: old}
+	}
+	withXDG := func(f *fakeSys) {
+		f.files["/etc/xdg"] = &fakeNode{mode: fs.ModeDir, ctimeNs: old}
+		f.files["/etc/xdg/nix"] = &fakeNode{mode: fs.ModeDir, ctimeNs: old}
+		f.files["/etc/xdg/nix/nix.conf"] = &fakeNode{data: xdg, ctimeNs: old}
+	}
+	// What the pinned binary resolves for each case.
+	resolved := configShow(map[string]any{
+		"trusted-users":         []any{"a03-override"},
+		"experimental-features": []any{"nix-command", "ca-derivations"},
+	})
+	cases := []struct {
+		name         string
+		mut          func(*fakeSys)
+		show         []byte
+		xdgSize      int64 // -1: missing
+		homeSize     int64 // -1: missing
+		trustedUsers []string
+		features     []string
+	}{
+		{"both absent", func(*fakeSys) {}, configShow(nil), -1, -1, []string{"root"}, []string{"nix-command"}},
+		{"home present", withHome, resolved, -1, int64(len(home)), []string{"a03-override"}, []string{"ca-derivations", "nix-command"}},
+		{
+			"both present", func(f *fakeSys) { withHome(f); withXDG(f) }, resolved, int64(len(xdg)), int64(len(home)),
+			[]string{"a03-override"},
+			[]string{"ca-derivations", "nix-command"},
+		},
+		// The files say otherwise; the binary's resolution is what counts.
+		{
+			"home present, binary reports the defaults", withHome, configShow(nil), -1, int64(len(home)),
+			[]string{"root"},
+			[]string{"nix-command"},
+		},
+	}
+	for _, c := range cases {
+		f := newFakeSys()
+		c.mut(f)
+		f.configShow = c.show
+		doc, err := Produce(f, producerCfg())
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		var roles []string
+		for _, s := range doc.Sources {
+			roles = append(roles, s.Role+":"+s.Path)
+		}
+		want := []string{"nix.conf:/etc/nix/nix.conf", "!include:/etc/nix/secret.conf", "user:/etc/xdg/nix/nix.conf", "user:/root/.config/nix/nix.conf"}
+		if !reflect.DeepEqual(roles, want) {
+			t.Errorf("%s: sources %v", c.name, roles)
+			continue
+		}
+		for i, size := range map[int]int64{2: c.xdgSize, 3: c.homeSize} {
+			s := doc.Sources[i]
+			switch {
+			case size < 0 && (s.Missing == nil || s.File != nil || s.Real != ""):
+				t.Errorf("%s: %s should be recorded missing: %+v", c.name, s.Path, s)
+			case size >= 0 && (s.Missing != nil || s.File == nil || s.Real != s.Path || s.Store || s.File.Size != size || s.File.CtimeNs != old):
+				t.Errorf("%s: %s should be tracked present: %+v", c.name, s.Path, s)
+			}
+		}
+		if !reflect.DeepEqual(doc.Settings.TrustedUsers, c.trustedUsers) || !reflect.DeepEqual(doc.Settings.ExperimentalFeatures, c.features) {
+			t.Errorf("%s: settings %v %v, want %v %v", c.name, doc.Settings.TrustedUsers, doc.Settings.ExperimentalFeatures, c.trustedUsers, c.features)
+		}
+		// The binary ran with exactly the daemon's environment (no HOME:
+		// Nix takes root's home from passwd, as the producer does).
+		if !reflect.DeepEqual(f.gotEnv, []string{"INVOCATION_ID=" + testInv, "LISTEN_FDS=1", "PATH=" + testPath, "LANG=C.UTF-8"}) {
+			t.Errorf("%s: child env %v", c.name, f.gotEnv)
+		}
+	}
+	// A present user file changed after the daemon started is incomplete.
+	f := newFakeSys()
+	withHome(f)
+	f.files["/root/.config/nix/nix.conf"].ctimeNs = (testStartUS + 1) * 1000
+	if _, err := Produce(f, producerCfg()); !errors.Is(err, ErrIncomplete) {
+		t.Errorf("user file changed after start: %v", err)
+	}
+}

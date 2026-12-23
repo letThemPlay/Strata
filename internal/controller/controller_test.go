@@ -366,19 +366,19 @@ func TestEvaluator(t *testing.T) {
 	}
 
 	write("echo 'error: \033[31massertion failed\033[0m: bad pool' >&2; exit 1")
-	if _, err := e.IR(context.Background(), "u", "hv-01"); err == nil || !strings.Contains(err.Error(), "assertion failed: bad pool") || strings.Contains(err.Error(), "\033") {
+	if _, err := e.IR(context.Background(), "git+file:///r?rev="+c1, "hv-01"); err == nil || !strings.Contains(err.Error(), "assertion failed: bad pool") || strings.Contains(err.Error(), "\033") {
 		t.Errorf("failure: %v", err)
 	}
 	write("echo 'error: cannot fetch input in offline mode' >&2; exit 1")
-	if _, err := e.IR(context.Background(), "u", "hv-01"); !errors.Is(err, ErrInputsMissing) {
+	if _, err := e.IR(context.Background(), "git+file:///r?rev="+c1, "hv-01"); !errors.Is(err, ErrInputsMissing) {
 		t.Errorf("offline: %v", err)
 	}
 	write("sleep 10")
 	e.Timeout = 100 * time.Millisecond
-	if _, err := e.IR(context.Background(), "u", "hv-01"); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, err := e.IR(context.Background(), "git+file:///r?rev="+c1, "hv-01"); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("timeout: %v", err)
 	}
-	if _, err := e.IR(context.Background(), "u", `x" or true`); err == nil {
+	if _, err := e.IR(context.Background(), "git+file:///r?rev="+c1, `x" or true`); err == nil {
 		t.Error("invalid node accepted")
 	}
 }

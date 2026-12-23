@@ -19,13 +19,26 @@ import (
 
 // Store paths for tests (Nix base-32 hashes).
 var (
-	drv1 = "/nix/store/" + strings.Repeat("a", 32) + "-nixos-system-hv-01.drv"
-	out1 = "/nix/store/" + strings.Repeat("b", 32) + "-nixos-system-hv-01"
-	drv2 = "/nix/store/" + strings.Repeat("c", 32) + "-nixos-system-hv-01.drv"
-	out2 = "/nix/store/" + strings.Repeat("d", 32) + "-nixos-system-hv-01"
-	sys1 = SystemEval{DrvPath: drv1, OutPath: out1}
-	sys2 = SystemEval{DrvPath: drv2, OutPath: out2}
+	drv1       = "/nix/store/" + strings.Repeat("a", 32) + "-nixos-system-hv-01.drv"
+	out1       = "/nix/store/" + strings.Repeat("b", 32) + "-nixos-system-hv-01"
+	drv2       = "/nix/store/" + strings.Repeat("c", 32) + "-nixos-system-hv-01.drv"
+	out2       = "/nix/store/" + strings.Repeat("d", 32) + "-nixos-system-hv-01"
+	evalClient = "/nix/store/6nq4al4f7kbf8fs238h4vy38gnyl3g31-nix-2.35.6/bin/nix"
+	sys1       = SystemEval{DrvPath: drv1, OutPath: out1, NixClient: evalClient}
+	sys2       = SystemEval{DrvPath: drv2, OutPath: out2, NixClient: evalClient}
 )
+
+// fromFake is sys as evaluated by the fake client at path fake (its
+// resolved path is the recorded provenance).
+func fromFake(t *testing.T, sys SystemEval, fake string) SystemEval {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys.NixClient = real
+	return sys
+}
 
 func base(p string) string { return strings.TrimPrefix(p, "/nix/store/") }
 
@@ -56,7 +69,7 @@ esac
 
 	script(`echo '` + v4Show(drv1, out1) + `'`)
 	got, err := e.System(context.Background(), url, "hv-01")
-	if err != nil || got != sys1 {
+	if err != nil || got != fromFake(t, sys1, fake) {
 		t.Fatalf("System %+v %v", got, err)
 	}
 	args, _ := os.ReadFile(filepath.Join(dir, "args"))
@@ -75,7 +88,7 @@ esac
 
 	// The earlier `derivation show` format (full paths) is read too.
 	script(`echo '{"` + drv1 + `":{"outputs":{"out":{"path":"` + out1 + `"}}}}'`)
-	if got, err := e.System(context.Background(), url, "hv-01"); err != nil || got != sys1 {
+	if got, err := e.System(context.Background(), url, "hv-01"); err != nil || got != fromFake(t, sys1, fake) {
 		t.Errorf("earlier format: %+v %v", got, err)
 	}
 
@@ -159,7 +172,7 @@ esac
 			t.Errorf("kind %q: %+v", kind, r)
 		}
 	}
-	if r := serveEvalOnce(t, e, req("system")); r.System == nil || *r.System != sys1 || r.IR != nil {
+	if r := serveEvalOnce(t, e, req("system")); r.System == nil || *r.System != fromFake(t, sys1, fake) || r.IR != nil {
 		t.Errorf("system: %+v", r)
 	}
 	// An unknown kind is refused, never evaluated as another kind.
@@ -176,7 +189,7 @@ func TestRemoteEvaluatorSystem(t *testing.T) {
 *) echo "unexpected: $*" >&2; exit 1 ;;
 esac`)
 	r := &RemoteEvaluator{Socket: socket, Timeout: 5 * time.Second}
-	if got, err := r.System(context.Background(), "git+file:///x?rev="+c1, "hv-01"); err != nil || got != sys1 {
+	if got, err := r.System(context.Background(), "git+file:///x?rev="+c1, "hv-01"); err != nil || got.DrvPath != sys1.DrvPath || got.OutPath != sys1.OutPath || got.NixClient == "" {
 		t.Fatalf("System %+v %v", got, err)
 	}
 	if _, err := r.System(context.Background(), "git+file:///x?ref=main", "hv-01"); err == nil {
@@ -608,5 +621,67 @@ func serveController(t *testing.T, c *Controller) func(method, path string) (int
 		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
+	}
+}
+
+// TestN48PlanningEvaluationProvenance: every evaluation records the client
+// that produced it; the planning lookup is keyed by that client, so an
+// evaluation by another executable (other path, or the same path now
+// resolving elsewhere, or the same version from another store path) is a
+// miss, never reused; re-evaluating with the same key replaces the entry.
+func TestN48PlanningEvaluationProvenance(t *testing.T) {
+	c, _, sys := hostController(t)
+	other := "/nix/store/0000000000000000000000000000000z-nix-2.35.6/bin/nix"
+	if _, err := c.PlanningEvaluation(evalClient); !errors.Is(err, ErrNoEvaluation) {
+		t.Fatalf("before any evaluation: %v", err)
+	}
+	hostEvaluated(t, c)
+	got, err := c.PlanningEvaluation(evalClient)
+	if err != nil || got.NixClient != evalClient || got.OutPath != out1 {
+		t.Fatalf("same client: %+v %v", got, err)
+	}
+	for _, cl := range []string{other, "/run/current-system/sw/bin/nix", ""} {
+		if _, err := c.PlanningEvaluation(cl); !errors.Is(err, ErrNoEvaluation) {
+			t.Errorf("client %q: a result by %s was returned: %v", cl, evalClient, err)
+		}
+	}
+	// The same commit evaluated by another client: a separate entry; each
+	// client sees only its own.
+	sys.mu.Lock()
+	s := sys.out[c1]
+	s.NixClient = other
+	sys.out[c1] = s
+	sys.mu.Unlock()
+	hostEvaluated(t, c)
+	if g, err := c.PlanningEvaluation(other); err != nil || g.NixClient != other {
+		t.Errorf("other client: %+v %v", g, err)
+	}
+	if g, err := c.PlanningEvaluation(evalClient); err != nil || g.NixClient != evalClient {
+		t.Errorf("first client after the second evaluated: %+v %v", g, err)
+	}
+	// Re-evaluation by the first client replaces its entry (no duplicates).
+	sys.mu.Lock()
+	s.NixClient = evalClient
+	sys.out[c1] = s
+	sys.mu.Unlock()
+	hostEvaluated(t, c)
+	n := 0
+	c.hostMu.Lock()
+	for _, r := range c.hostResults {
+		if r.NixClient == evalClient {
+			n++
+		}
+	}
+	c.hostMu.Unlock()
+	if n != 1 {
+		t.Errorf("%d entries for one key", n)
+	}
+	// A result without recorded provenance is refused as a whole.
+	sys.mu.Lock()
+	s.NixClient = ""
+	sys.out[c1] = s
+	sys.mu.Unlock()
+	if hc := hostEvaluated(t, c); hc.Evaluation.State != HostEvalFailed || !strings.Contains(hc.Evaluation.Error, "Nix client") {
+		t.Errorf("result without provenance: %+v", hc.Evaluation)
 	}
 }

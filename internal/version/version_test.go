@@ -4,6 +4,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/letthemplay/Strata/internal/faultpoint"
 )
 
 func TestGet(t *testing.T) {
@@ -61,5 +63,18 @@ func TestInfoString(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("String() = %q, missing %q", s, want)
 		}
+	}
+}
+
+// TestFaultInjectionReported: the field is the compiled capability (the
+// `faultinject` build tag), never an environment setting.
+func TestFaultInjectionReported(t *testing.T) {
+	t.Setenv("STRATA_FAULTPOINT", "anything")
+	info := Get()
+	if info.FaultInjection != faultpoint.Enabled {
+		t.Fatalf("FaultInjection %v, compiled %v", info.FaultInjection, faultpoint.Enabled)
+	}
+	if strings.Contains(info.String(), "fault injection") != faultpoint.Enabled {
+		t.Errorf("String() %q", info.String())
 	}
 }

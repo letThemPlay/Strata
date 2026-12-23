@@ -264,3 +264,28 @@ synchronization. The last applied and pinned commits are kept in
 | `fetch: ... Permission denied (publickey)` | The deploy key is not registered on the Git server. |
 | `Permission denied (publickey)` on `sudo git pull` in `/etc/nixos` | Git is not using the deploy key: set `core.sshCommand` ([host changes](#host-changes)). `sudo ssh -i /etc/strata/gitops-key -T git@HOST` tests the key itself. |
 | `observe the node: ...` | The agent is not reachable (`systemctl status strata-agent`). |
+| `fetch: git fetch: git operation interrupted (context canceled)` | The controller stopped (or a command timed out, `... deadline exceeded`) during a fetch. Nothing was applied; the next sync fetches again. Any lock file git could not remove is removed by the next sync when the controller can prove it was left by that interrupted fetch (logged as `removed a lock file left by an interrupted operation`). |
+| `the repository is in use: a git process started for ... is still running` | A git process the controller started (possibly before a restart) has not exited. The sync is retried later; nothing was changed. If it persists, find it with `systemctl status strata-controller` (`ps -u strata-controller`). |
+| `the repository is in use: another process holds .../repo.git.owner` | A second controller (or a manual `strata-controller run`) uses the same state directory. Stop it. |
+| `the repository is locked: ... holds HEAD.lock, ... Nothing was removed` | A lock file the controller cannot attribute to its own interrupted operation (for example one left by a controller version without lock recovery, after a crash, or by a manual `git` command). See [a locked repository](#a-locked-repository). |
+
+### A locked repository
+
+The controller removes a lock file in its repository only when it can prove
+the file was left by its own interrupted operation (see ADR-0025). Otherwise
+it refuses to synchronize and leaves the repository untouched. To recover:
+
+1. `sudo systemctl stop strata-controller`, and check that no process of its
+   user remains: `ps -u strata-controller` (the evaluation service's
+   processes stop with their requests).
+2. Inspect the lock files the message names under
+   `/var/lib/strata-controller/repo.git/`. With no process running, a lock
+   file is an abandoned, uncommitted change: `sudo rm` it. Alternatively
+   remove the whole `/var/lib/strata-controller/repo.git` directory; it is
+   fetched again at the next sync (signature and history checks then use
+   the fetched history).
+3. `sudo systemctl start strata-controller` and `strata config sync`.
+
+The recovery does not cover a repository damaged by a power loss or a full
+disk (corrupt objects or references): git then reports the damage and the
+sync fails; remove the repository directory as in step 2.

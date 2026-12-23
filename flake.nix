@@ -40,6 +40,7 @@
           (lib.fileset.fileFilter (file: file.hasExt "go") ./internal)
           (lib.fileset.fileFilter (file: file.hasExt "go") ./tools)
           # Golden files used by Go tests.
+          ./internal/hostbuild/testdata
           ./internal/install/testdata
           ./internal/ir/testdata
         ];
@@ -279,6 +280,21 @@
           nixos-networks = import ./nix/tests/nixos/networks.nix { inherit self pkgs; };
           nixos-vms = import ./nix/tests/nixos/vms.nix { inherit self pkgs; };
           nixos-gitops = import ./nix/tests/nixos/gitops.nix { inherit self pkgs; };
+          nixos-nix-attest = import ./nix/tests/nixos/nix-attest.nix { inherit self pkgs; };
+          nixos-lock-observation = import ./nix/tests/nixos/lock-observation.nix { inherit self pkgs; };
+          nixos-host-roots = import ./nix/tests/nixos/host-roots.nix { inherit self pkgs; };
+          nixos-host-plan = import ./nix/tests/nixos/host-plan.nix { inherit self pkgs; };
+          nixos-host-exec = import ./nix/tests/nixos/host-exec.nix { inherit self pkgs; };
+          nixos-host-build = import ./nix/tests/nixos/host-build.nix { inherit self pkgs; };
+          nixos-host-build-prod = import ./nix/tests/nixos/host-build.nix {
+            inherit self pkgs;
+            production = true;
+          };
+          nixos-host-boot = import ./nix/tests/nixos/host-build.nix {
+            inherit self pkgs;
+            boot = true;
+          };
+          nixos-eval-isolation = import ./nix/tests/nixos/eval-isolation.nix { inherit self pkgs; };
           nixos-nic-names = import ./nix/tests/nixos/nic-names.nix { inherit self pkgs; };
 
           # The reference host builds for every supported system.

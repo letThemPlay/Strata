@@ -101,6 +101,11 @@ func (d *Deployment) transition(state, note string, at time.Time) {
 type State struct {
 	LastApplied string `json:"lastApplied,omitempty"`
 	Pinned      string `json:"pinned,omitempty"`
+	// TargetEpoch, TargetGeneration and Target are the host build target
+	// identity (target.go, design addendum §3).
+	TargetEpoch      string    `json:"targetEpoch,omitempty"`
+	TargetGeneration uint64    `json:"targetGeneration,omitempty"`
+	Target           TargetRef `json:"target,omitzero"`
 }
 
 // Store keeps deployment records (one JSON file each) and the state in a

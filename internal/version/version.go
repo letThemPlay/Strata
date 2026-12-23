@@ -12,6 +12,8 @@ package version
 import (
 	"fmt"
 	"runtime"
+
+	"github.com/letthemplay/Strata/internal/faultpoint"
 )
 
 // Default values used when a binary is built without link-time metadata
@@ -33,6 +35,10 @@ type Info struct {
 	Commit    string `json:"commit"`
 	GoVersion string `json:"goVersion"`
 	Platform  string `json:"platform"`
+	// FaultInjection reports whether this binary was compiled with the
+	// test-only fault injection (the `faultinject` build tag; addendum
+	// §13.1). Production packages are built without it: false.
+	FaultInjection bool `json:"faultInjection"`
 }
 
 // Get returns the build information for the running binary.
@@ -52,10 +58,16 @@ func newInfo(v, c string) Info {
 		Commit:    c,
 		GoVersion: runtime.Version(),
 		Platform:  runtime.GOOS + "/" + runtime.GOARCH,
+
+		FaultInjection: faultpoint.Enabled,
 	}
 }
 
 // String renders the build information on a single line.
 func (i Info) String() string {
-	return fmt.Sprintf("%s (commit %s, %s, %s)", i.Version, i.Commit, i.GoVersion, i.Platform)
+	s := fmt.Sprintf("%s (commit %s, %s, %s)", i.Version, i.Commit, i.GoVersion, i.Platform)
+	if i.FaultInjection {
+		s += " [test build: fault injection]"
+	}
+	return s
 }

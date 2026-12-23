@@ -259,11 +259,14 @@ func TestVerifyRefusesRewinds(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	ok := Repo{URL: "https://git.example.org/infra.git", Branch: "main", AllowedSignersFile: "/x"}
-	if err := ok.Check(); err != nil {
+	// A Repo holds a mutex and is not copied: ok returns a fresh one.
+	ok := func() *Repo {
+		return &Repo{URL: "https://git.example.org/infra.git", Branch: "main", AllowedSignersFile: "/x"}
+	}
+	if err := ok().Check(); err != nil {
 		t.Errorf("https: %v", err)
 	}
-	sshOK := ok
+	sshOK := ok()
 	sshOK.URL, sshOK.SSHKeyFile, sshOK.KnownHostsFile = "ssh://git@git.example.org/infra.git", "/k", "/kh"
 	if err := sshOK.Check(); err != nil {
 		t.Errorf("ssh: %v", err)
@@ -279,8 +282,8 @@ func TestCheck(t *testing.T) {
 		"branch option":    func(r *Repo) { r.Branch = "--upload-pack=x" },
 		"no signers":       func(r *Repo) { r.AllowedSignersFile = "" },
 	} {
-		r := ok
-		edit(&r)
+		r := ok()
+		edit(r)
 		if err := r.Check(); err == nil {
 			t.Errorf("%s accepted", name)
 		}

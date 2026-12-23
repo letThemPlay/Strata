@@ -13,6 +13,7 @@ import (
 
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/incus"
+	"github.com/letthemplay/Strata/internal/nixattest"
 )
 
 // DefaultSocket is the Incus Unix socket.
@@ -24,7 +25,7 @@ const requestTimeout = 10 * time.Minute
 
 // Subcommands returns the strata-host subcommands. root is the host's "/".
 func Subcommands(root fs.FS) []cli.Subcommand {
-	return []cli.Subcommand{{
+	return []cli.Subcommand{nixattest.ProducerCommand(), {
 		Name:    "incus-setup",
 		Usage:   "--config FILE [--socket PATH]",
 		Summary: "Apply the declared Incus project, agent identity and storage pools",

@@ -34,10 +34,25 @@ let
     knownHostsFile = "${knownHosts}";
     sshKey = "gitops-ssh-key";
   }
-  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; };
+  // lib.optionalAttrs (g.httpsTokenFile != null) { token = "gitops-token"; }
+  # Host builds (design addendum §13.1, stage 5b-8a): written only with
+  # strata.gitops.hostBuild.enable (./host-build.nix). The controller serves
+  # the host-build API only with this section, after its startup recovery.
+  // lib.optionalAttrs g.hostBuild.enable {
+    hostBuild = {
+      nixClient = "${config.nix.package.out}/bin/nix";
+      nixPackage = "${config.nix.package.out}";
+      systemctl = "${config.systemd.package}/bin/systemctl";
+    };
+  };
   controllerConfig = pkgs.writeText "strata-controller.json" (builtins.toJSON g.settings);
 in
 {
+  imports = [
+    ./nix-attest.nix
+    ./host-build.nix
+  ];
+
   options.strata.gitops = {
     enable = lib.mkEnableOption "the Strata controller: declarative workloads from a Git repository";
 
@@ -156,11 +171,26 @@ in
     users.users.strata-controller = {
       isSystemUser = true;
       group = "strata-controller";
-      # Reaches the agent's API socket.
+      # Reaches the agent's API socket. (The agent and the controller
+      # authorise callers by this membership in the user database, so the
+      # evaluation service, which runs as the same user, is isolated by its
+      # sandbox instead: R2, below.)
       extraGroups = [ "strata-operators" ];
       home = "/var/lib/strata-controller";
     };
     users.groups.strata-controller = { };
+
+    # The host's declared kernel (PR 5b, T4 kernel support guard N35): the
+    # configured kernel's release, machine and store path, as immutable,
+    # root-owned store content. The controller compares it with the running
+    # kernel's uname and build-id and with its verified support list; it is
+    # a declaration of the configured kernel, not proof of the running one.
+    environment.etc."strata/kernel-identity.json".text = builtins.toJSON {
+      schema = "strata-kernel-identity/1";
+      release = config.boot.kernelPackages.kernel.modDirVersion;
+      machine = pkgs.stdenv.hostPlatform.uname.processor;
+      package = "${config.boot.kernelPackages.kernel}";
+    };
 
     systemd = {
       sockets.strata-controller = {
@@ -215,6 +245,22 @@ in
           MemoryMax = "4G";
           TasksMax = 64;
 
+          # Isolated from Strata's privileged local APIs (5b-8a, R2): it
+          # processes repository content, but runs as the controller's user,
+          # which the controller and the agent authorise. So it must not
+          # reach their sockets, nor start further evaluations through its
+          # own: /run/strata is hidden (its connection is an inherited file
+          # descriptor; nothing there is opened), and its own PID namespace
+          # hides the controller's processes, whose /proc/<pid>/root would
+          # otherwise lead back to /run/strata and to the controller's
+          # credentials (/run/credentials/strata-controller.service, which
+          # systemd's ACL lets this user read on the host; in this unit's
+          # own mount namespace it is absent), and which it could signal.
+          # Both are checked at runtime by nixos-eval-isolation. The
+          # controller's state directory stays readable (same user; read
+          # only here): a dedicated evaluator user would separate it.
+          InaccessiblePaths = [ "/run/strata" ];
+          PrivatePIDs = true;
           PrivateNetwork = true;
           IPAddressDeny = "any";
           # The nix-daemon socket only.
@@ -272,6 +318,17 @@ in
           ExecStart = "${lib.getExe' cfg.package "strata-controller"} run --config ${controllerConfig} --state-dir /var/lib/strata-controller --credentials %d";
           Restart = "on-failure";
           RestartSec = 10;
+          # A stop's SIGTERM goes to the controller only; it ends its own
+          # children (the host build client through the executor's
+          # shutdown kill, git's process group, nix-store queries). With
+          # control-group, systemd also SIGTERMed the build client, which
+          # could exit before the controller recorded the shutdown (an
+          # ordinary FAILED instead of UNCERTAIN monitor-interrupted:
+          # implementation notes, "S8 follow-up: graceful-shutdown /
+          # client-exit race"). systemd's SIGKILL (stop timeout, or any
+          # process left after the controller exits) still reaches the
+          # whole cgroup.
+          KillMode = "mixed";
           Sockets = [ "strata-controller.socket" ];
           StateDirectory = "strata-controller";
           StateDirectoryMode = "0700";

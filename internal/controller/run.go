@@ -16,8 +16,10 @@ import (
 	"github.com/letthemplay/Strata/internal/agent"
 	"github.com/letthemplay/Strata/internal/agent/api"
 	"github.com/letthemplay/Strata/internal/agent/client"
+	"github.com/letthemplay/Strata/internal/buildctl"
 	"github.com/letthemplay/Strata/internal/cli"
 	"github.com/letthemplay/Strata/internal/gitops"
+	"github.com/letthemplay/Strata/internal/nixexec"
 	"github.com/letthemplay/Strata/internal/version"
 )
 
@@ -71,7 +73,7 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 	}
 	repo := &gitops.Repo{
 		Dir: filepath.Join(stateDir, "repo.git"), URL: cfg.Repository, Branch: cfg.Branch,
-		KnownHostsFile: cfg.KnownHostsFile, AllowedSignersFile: allowed,
+		KnownHostsFile: cfg.KnownHostsFile, AllowedSignersFile: allowed, Log: logger,
 	}
 	if cfg.SSHKey != "" {
 		repo.SSHKeyFile = filepath.Join(creds, cfg.SSHKey)
@@ -83,7 +85,10 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		return err //nolint:wrapcheck // The message names the setting.
 	}
 	agentClient := &client.Client{Socket: agentSocket}
-	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second}
+	// The controller's nixGate (§2.2): every Nix operation it starts or
+	// requests takes it in its policy's mode.
+	gate := &nixexec.Gate{}
+	evaluator := &RemoteEvaluator{Socket: evalSocket, Timeout: time.Duration(cfg.EvalTimeoutSeconds) * time.Second, Gate: gate}
 	c := &Controller{
 		Config: cfg, Repo: repo, Log: logger,
 		Eval:       evaluator,
@@ -95,11 +100,21 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		Version:    version.Get().Version,
 	}
 
+	if cfg.HostBuild != nil {
+		c.Builds = newBuilds(c, *cfg.HostBuild, stateDir, gate, logger) //nolint:contextcheck // wiring only; its closures run within later operations
+	}
+	// The build journals' ownership (acquired by recoverBuilds) is released
+	// only here, when serve returns: after Run has shut host builds down
+	// and waited for them, and after the API stopped. Until then the
+	// Controller retains it, whatever happened to Builds.
+	defer c.releaseBuildsOwner()
+
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := c.Init(ctx); err != nil {
 		return err
 	}
+	c.recoverBuilds(ctx)
 	listener, err := agent.SystemdListener()
 	if err != nil {
 		return err //nolint:wrapcheck // Names the socket.
@@ -118,6 +133,46 @@ func serve(ctx context.Context, logger *slog.Logger, configFile, stateDir, creds
 		return <-errc
 	}
 	return nil
+}
+
+// recoverBuilds runs host build startup recovery before the API is served
+// (§2). It first takes the build journals' ownership lock (R-S slice 1)
+// and retains it in the Controller for the process's life. If either
+// can't complete, host builds stay unavailable: Builds is cleared, so the
+// routes aren't registered (fail closed); the workload pipeline is
+// unaffected. A failed recovery keeps the ownership: no other process can
+// take the journals while this controller runs.
+func (c *Controller) recoverBuilds(ctx context.Context) {
+	if c.Builds == nil {
+		return
+	}
+	if c.buildsOwner == nil {
+		owner, err := buildctl.AcquireOwner(c.Builds.Dir)
+		if err != nil {
+			c.log().ErrorContext(ctx, "host build journals can't be owned: host builds are unavailable", "error", err)
+			c.Builds = nil
+			return
+		}
+		c.buildsOwner = owner
+	}
+	c.Builds.Owner = c.buildsOwner
+	if err := c.Builds.Recover(ctx); err != nil {
+		c.log().ErrorContext(ctx, "host build recovery failed: host builds are unavailable (the journals stay owned by this controller)", "error", err)
+		c.Builds = nil
+	}
+}
+
+// releaseBuildsOwner releases the build journals' ownership at the
+// controller's orderly shutdown (serve's return). Never called while the
+// controller runs.
+func (c *Controller) releaseBuildsOwner() {
+	if c.buildsOwner == nil {
+		return
+	}
+	if err := c.buildsOwner.Close(); err != nil {
+		c.log().Error("host build journal ownership not released", "error", err)
+	}
+	c.buildsOwner = nil
 }
 
 // DefaultEvalSocket is the evaluation service's socket.

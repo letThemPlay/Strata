@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,14 +9,16 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/letthemplay/Strata/internal/nixexec"
 )
 
 // maxIRBytes bounds the evaluator's output (as ir.Parse does).
-const maxIRBytes = 8 << 20
+const maxIRBytes = nixexec.MaxEvalBytes
 
 // ErrInputsMissing reports that the commit's flake inputs are not on the
 // host: the evaluation has no network, so they must already be in the
@@ -73,7 +74,9 @@ func (e *EvalError) Unwrap() error {
 // Evaluator evaluates the IR of a commit with Nix, offline, in pure mode
 // and without import-from-derivation (ADR-0025). The service that runs it
 // (strata-controller-eval) has no network, so evaluation cannot download
-// anything whatever the configuration contains.
+// anything whatever the configuration contains. The Nix processes are
+// nixexec's evaluation operations (§2.2 rows 1 and 2); this type only
+// interprets their results.
 type Evaluator struct {
 	// Nix is the nix binary (default "nix" from PATH).
 	Nix string
@@ -87,73 +90,36 @@ var (
 	offlineFailure = regexp.MustCompile(`(?i)(offline mode|unable to download|cannot (be )?fetch|does not exist in the Nix store|not available in the store|Could not resolve host|Couldn't connect)`)
 )
 
-// restricted is a nix command (its words, then the installable last)
-// kept offline, pure, without import-from-derivation and without
-// substitution (ADR-0025).
-func restricted(words ...string) []string {
-	n := len(words) - 1
-	return append(append(append([]string{}, words[:n]...),
-		"--offline", "--no-write-lock-file", "--quiet",
-		"--option", "allow-import-from-derivation", "false",
-		"--option", "pure-eval", "true",
-		"--option", "substitute", "false",
-	), words[n])
+// runner is the nixexec evaluator for this configuration. PATH is the
+// service's own, as before the move into nixexec.
+func (e *Evaluator) runner() *nixexec.Evaluator {
+	return &nixexec.Evaluator{Nix: e.Nix, Home: e.Home, Path: os.Getenv("PATH"), Timeout: e.Timeout}
 }
 
-func (e *Evaluator) timeout() time.Duration {
-	if e.Timeout == 0 {
-		return 5 * time.Minute
+// result interprets an evaluation operation's outcome: a process that did
+// not start, did not complete or exceeded its output bound is an error of
+// its own; a non-zero exit is an EvalError with Nix's message.
+func evalResult(res nixexec.Result, err error) (nixexec.Result, error) {
+	switch {
+	case errors.Is(err, nixexec.ErrEvalArgument):
+		return res, err
+	case err != nil:
+		return res, fmt.Errorf("evaluation: %w", err)
+	case res.Exit != 0:
+		detail := nixError(string(res.Stderr))
+		return res, &EvalError{Detail: detail, InputsMissing: offlineFailure.MatchString(detail)}
 	}
-	return e.Timeout
-}
-
-// run runs nix with args (after the experimental features) and returns
-// its standard output, at most limit bytes. ctx carries the evaluation's
-// deadline, timeout is only reported. env is added to nix's environment.
-func (e *Evaluator) run(ctx context.Context, timeout time.Duration, limit int, env []string, args ...string) ([]byte, error) {
-	bin := e.Nix
-	if bin == "" {
-		bin = "nix"
-	}
-	cmd := exec.CommandContext(ctx, bin, //nolint:gosec // Fixed arguments; flake URLs, nodes and store paths are validated.
-		append([]string{"--extra-experimental-features", "nix-command flakes"}, args...)...)
-	// After the timeout, do not wait for children that keep the pipes open.
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + e.Home,
-		"XDG_CACHE_HOME=" + e.Home + "/.cache",
-		"LC_ALL=C",
-	}
-	cmd.Env = append(cmd.Env, env...)
-	var stdout, stderr limitedBuffer
-	stdout.limit, stderr.limit = limit, 1<<20
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("evaluation timed out after %s", timeout)
-	}
-	if stdout.over {
-		return nil, fmt.Errorf("evaluation output exceeds %d bytes", limit)
-	}
-	if err != nil {
-		detail := nixError(stderr.String())
-		return nil, &EvalError{Detail: detail, InputsMissing: offlineFailure.MatchString(detail)}
-	}
-	return stdout.Bytes(), nil
+	return res, nil
 }
 
 // IR evaluates nixosConfigurations.<node>.config.strata.ir of flakeURL
 // and returns the JSON.
 func (e *Evaluator) IR(ctx context.Context, flakeURL, node string) ([]byte, error) {
-	if !nodePattern.MatchString(node) {
-		return nil, fmt.Errorf("node %q is not a valid node ID", node)
+	res, err := evalResult(e.runner().EvalIR(ctx, flakeURL, node))
+	if err != nil {
+		return nil, err
 	}
-	timeout := e.timeout()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	attr := flakeURL + `#nixosConfigurations."` + node + `".config.strata.ir`
-	return e.run(ctx, timeout, maxIRBytes, nil, restricted("eval", "--json", attr)...)
+	return res.Stdout, nil
 }
 
 // SystemEval is a node's evaluated NixOS system: the derivation of
@@ -162,6 +128,11 @@ func (e *Evaluator) IR(ctx context.Context, flakeURL, node string) ([]byte, erro
 type SystemEval struct {
 	DrvPath string `json:"drvPath"`
 	OutPath string `json:"outPath"`
+	// NixClient is the provenance of the result (N48): the resolved Nix
+	// executable that ran the evaluation (nixexec.Result.Client). It is
+	// recorded, not checked here; the planner accepts a result only from
+	// the verified planning client.
+	NixClient string `json:"nixClient"`
 }
 
 // storePath is a store path: the store, a Nix base-32 hash and a name.
@@ -175,6 +146,8 @@ func (s SystemEval) Validate() error {
 		return fmt.Errorf("derivation %q is not a store derivation", s.DrvPath)
 	case !storePath.MatchString(s.OutPath) || strings.HasSuffix(s.OutPath, ".drv"):
 		return fmt.Errorf("output %q is not a store path", s.OutPath)
+	case !filepath.IsAbs(s.NixClient) || filepath.Clean(s.NixClient) != s.NixClient:
+		return fmt.Errorf("the evaluating Nix client %q is not recorded as a clean absolute path", s.NixClient)
 	}
 	return nil
 }
@@ -191,23 +164,11 @@ func (s SystemEval) Validate() error {
 // to the store; it builds nothing) and reports the derivation and its
 // output from one evaluation.
 func (e *Evaluator) System(ctx context.Context, flakeURL, node string) (SystemEval, error) {
-	if !nodePattern.MatchString(node) {
-		return SystemEval{}, fmt.Errorf("node %q is not a valid node ID", node)
-	}
-	timeout := e.timeout()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	attr := flakeURL + `#nixosConfigurations."` + node + `".config.system.build.toplevel`
-	// Instantiating writes derivations, through nix-daemon: named
-	// explicitly rather than left to nix's automatic store choice in the
-	// service's read-only view of /nix. The evaluation cache is off, so
-	// every system evaluation computes its paths from the commit itself.
-	show, err := e.run(ctx, timeout, maxIRBytes, []string{"NIX_REMOTE=daemon"},
-		restricted("derivation", "show", "--option", "eval-cache", "false", attr)...)
+	res, err := evalResult(e.runner().EvalSystem(ctx, flakeURL, node))
 	if err != nil {
 		return SystemEval{}, err
 	}
-	sys, err := parseDerivationShow(show)
+	sys, err := parseDerivationShow(res.Stdout, res.Client)
 	if err != nil {
 		return SystemEval{}, fmt.Errorf("system evaluation: %w", err)
 	}
@@ -225,7 +186,7 @@ type drvJSON struct {
 // derivation: the format of Nix 2.35 (version 4: derivations keyed by base
 // name, base-name output paths) and the earlier one (keyed by full path,
 // full output paths). It returns the derivation and its output "out".
-func parseDerivationShow(show []byte) (SystemEval, error) {
+func parseDerivationShow(show []byte, client string) (SystemEval, error) {
 	var v4 struct {
 		Derivations map[string]drvJSON `json:"derivations"`
 	}
@@ -249,7 +210,7 @@ func parseDerivationShow(show []byte) (SystemEval, error) {
 	}
 	var sys SystemEval
 	for name, d := range drvs {
-		sys = SystemEval{DrvPath: full(name), OutPath: full(d.Outputs["out"].Path)}
+		sys = SystemEval{DrvPath: full(name), OutPath: full(d.Outputs["out"].Path), NixClient: client}
 	}
 	if err := sys.Validate(); err != nil {
 		return SystemEval{}, err
@@ -271,24 +232,6 @@ func nixError(s string) string {
 		lines = lines[len(lines)-40:]
 	}
 	return strings.Join(lines, "\n")
-}
-
-// limitedBuffer keeps at most limit bytes and records overflow.
-type limitedBuffer struct {
-	bytes.Buffer
-	limit int
-	over  bool
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if room := b.limit - b.Len(); len(p) > room {
-		b.over = true
-		if room > 0 {
-			b.Buffer.Write(p[:room])
-		}
-		return len(p), nil
-	}
-	return b.Buffer.Write(p) //nolint:wrapcheck // bytes.Buffer never fails.
 }
 
 // evalRequest and evalReply are the protocol of the evaluation service: one
@@ -359,6 +302,10 @@ var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 type RemoteEvaluator struct {
 	Socket  string
 	Timeout time.Duration
+	// Gate is the controller's nixGate, held shared from sending the
+	// request until the reply (§2.2 rows 1 and 2): the service's nix
+	// process has been reaped by then. Nil: no gate (tests).
+	Gate *nixexec.Gate
 }
 
 // IR implements IREvaluator. flakeURL must be the repository's URL of a
@@ -396,6 +343,13 @@ func (r *RemoteEvaluator) call(ctx context.Context, flakeURL, node, kind string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.Timeout+30*time.Second)
 	defer cancel()
+	if r.Gate != nil {
+		release, err := r.Gate.Hold(nixexec.Shared)
+		if err != nil {
+			return evalReply{}, fmt.Errorf("evaluation service: %w", err)
+		}
+		defer release()
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", r.Socket)
 	if err != nil {

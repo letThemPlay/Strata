@@ -258,6 +258,8 @@ plans (M3; experimental). See [configuration from Git](gitops.md).
 | `strata.gitops.evalTimeout` | 10–3600 | `300` | Seconds one evaluation may take. |
 | `strata.gitops.autoApply` | `"none"` or `"safe"` | `"none"` | `"safe"`: apply plans without approval when they restart, delete or restore nothing and have no item that cannot be applied. Others still wait for approval. |
 | `strata.gitops.keepDeployments` | null or positive integer | `null` | Keep only this many finished deployment records (the newest); `null` keeps all. Records awaiting approval or in progress are never removed. |
+| `strata.gitops.nixAttestation.enable` | bool | `false` | Publish the nix-daemon configuration attestation (experimental) that host builds check before every build. Requires `strata.gitops.enable` and `nix.enable`. |
+| `strata.gitops.hostBuild.enable` | bool | `false` | Serve the controller's host-build API (`strata host build`, `history`, `show`, `resolve`, `recover-root`; experimental, not merged): build the host's NixOS system for the current target **without activating it**. Requires `strata.gitops.enable` and `strata.gitops.nixAttestation.enable`. Off: the routes don't exist (404) and the CLI names this option. See [host configuration](host-deployment.md#building). |
 
 ## Disk
 
@@ -287,6 +289,7 @@ evaluation. systemd-boot keeps at most 10 generations
 | Path / unit | Content |
 |---|---|
 | `/etc/strata/node.json` | `{"apiVersion": "node.strata.dev/v1alpha1", "id": ..., "role": ...}` |
+| `/etc/strata/kernel-identity.json` | With `strata.gitops.enable`: `{"schema": "strata-kernel-identity/1", "release", "machine", "package"}` of the **configured** kernel (store content). Used only by the experimental PR 5b lock observation (T4), which also requires the running kernel's build-id to match a verified build; it is not proof of the running kernel. |
 | `strata-agent.service` | Discovers hardware at start, every minute, and on `systemctl reload`. Changes are logged at info level. |
 | `/var/lib/strata/hardware.json` | Hardware report, `apiVersion: hardware.strata.dev/v1alpha1`. Root-readable only. |
 | `/etc/systemd/network/10-strata-management.network` | Management interface configuration. |
